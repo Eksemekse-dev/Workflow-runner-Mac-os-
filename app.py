@@ -1,6 +1,6 @@
 from __future__ import annotations
-import ipaddress, os, re, shlex, threading, time, uuid
-from pathlib import Path
+import ipaddress, io, os, re, shlex, shutil, threading, time, uuid, urllib.request, zipfile
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 import paramiko, yaml
 from scp import SCPClient
@@ -15,7 +15,7 @@ app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 lock = threading.RLock()
 job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None, "ssh": None, "channel": None, "started_at": None, "finished_at": None}
 ALLOWED = {"swift": {"build", "test"}, "xcodebuild": {"build", "test", "archive", "-version", "-showsdks"}}
-KNOWN_ACTIONS = ("actions/checkout@", "actions/setup-python@", "actions/setup-node@", "maxim-lobanov/setup-xcode@")
+KNOWN_ACTIONS = ("actions/checkout@", "actions/setup-python@", "actions/setup-node@", "maxim-lobanov/setup-xcode@", "actions/upload-artifact@")
 
 def log(message):
     with lock:
@@ -141,8 +141,21 @@ def inspect_workflow(raw):
                 if binary not in ALLOWED or len(args) < 2 or args[1] not in ALLOWED[binary]:
                     unsupported.append(f"{jid}, krok {number}: komenda poza obsługiwanym zakresem: {command}")
                     continue
+                if (len(args) == 5 and args[:3] == ["git", "clone", "--recursive"]
+                        and args[3] == "https://github.com/theos/theos.git" and args[4] == "$HOME/theos"):
+                    plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "theos_clone", "display": command})
+                    continue
+                if re.fullmatch(r"""echo\s+["']?THEOS=\$HOME/theos["']?\s*>>\s*\$GITHUB_ENV""", command):
+                    plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "theos_env", "display": command})
+                    continue
+                if args == ["make", "package", "FINALPACKAGE=1"]:
+                    plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "theos_make", "display": command})
+                    continue
                 if any(op in command for op in (";", "&&", "||", "|", ">", "<", "$(", chr(96))):
                     unsupported.append(f"{jid}, krok {number}: operatory powłoki nie są obsługiwane.")
+                    continue
+                if binary not in ALLOWED or len(args) < 2 or args[1] not in ALLOWED[binary]:
+                    unsupported.append(f"{jid}, krok {number}: komenda poza obsługiwanym zakresem: {command}")
                     continue
                 plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "command", "args": args, "display": command})
     return {"name": str(data.get("name", "GitHub Actions workflow")), "plan": plan, "unsupported": unsupported}
@@ -187,7 +200,7 @@ def remote_artifacts(client, remote_repo, jid):
     remote_run(client, "mkdir -p " + shlex.quote(remote_out))
     command = (
         "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
-        "-type f \\( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.ipa' -o -iname '*.zip' \\) -print; "
+        "-type f \\( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.ipa' -o -iname '*.zip' -o -iname '*.deb' \\) -print; "
         "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
         "-type d \\( -name '*.app' -o -name '*.xcarchive' \\) -print"
     )
@@ -224,8 +237,8 @@ def execute(repository, raw_workflow, jid):
         parsed = inspect_workflow(raw_workflow)
         if parsed["unsupported"]:
             raise ValueError("Workflow ma nieobsługiwane kroki: " + " | ".join(parsed["unsupported"]))
-        if not any(x["kind"] == "command" for x in parsed["plan"]):
-            raise ValueError("Nie znaleziono obsługiwanej komendy Swift/Xcode.")
+        if not any(x["kind"] in ("command", "theos_clone", "theos_make") for x in parsed["plan"]):
+            raise ValueError("Nie znaleziono obsługiwanej komendy Swift/Xcode/Theos.")
         client, cfg = connect_mac()
         with lock:
             job["ssh"] = client
@@ -246,6 +259,15 @@ def execute(repository, raw_workflow, jid):
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
         for step in parsed["plan"]:
+            if step["kind"] == "theos_clone":
+                remote_run(client, 'if [ ! -d "$HOME/theos/.git" ]; then git clone --recursive https://github.com/theos/theos.git "$HOME/theos"; else echo "Theos already exists"; fi', timeout=900)
+                continue
+            if step["kind"] == "theos_env":
+                log("[ENV] THEOS ustawiono dla kroku make na $HOME/theos.")
+                continue
+            if step["kind"] == "theos_make":
+                remote_run(client, 'cd ' + shlex.quote(remote_repo) + ' && export THEOS="$HOME/theos" && make package FINALPACKAGE=1', timeout=3600)
+                continue
             if step["kind"] == "action":
                 log(f"[POMINIĘTO] {step['name']}: {step['note']}")
                 continue
@@ -276,6 +298,49 @@ def execute(repository, raw_workflow, jid):
             job["ssh"] = None
             job["channel"] = None
             job["finished_at"] = time.time()
+
+@app.post("/api/update")
+def update_app():
+    """Update app files, preserving local credentials and generated data."""
+    archive_url = "https://codeload.github.com/Eksemekse-dev/Workflow-runner-Mac-os-/zip/refs/heads/main"
+    try:
+        req = urllib.request.Request(archive_url, headers={"User-Agent": "LocalActions-Updater"})
+        with urllib.request.urlopen(req, timeout=45) as response:
+            payload = response.read(50 * 1024 * 1024 + 1)
+        if len(payload) > 50 * 1024 * 1024:
+            raise ValueError("Archiwum aktualizacji przekracza 50 MB.")
+        updated, skipped = [], []
+        protected = {"mac_connection.txt", ".git", ".venv", "builds", "repositories", "__pycache__"}
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            members = archive.infolist()
+            if not members:
+                raise ValueError("Pobrane archiwum jest puste.")
+            prefix = members[0].filename.split("/", 1)[0] + "/"
+            for member in members:
+                if member.is_dir() or not member.filename.startswith(prefix):
+                    continue
+                relative = member.filename[len(prefix):]
+                parts = PurePosixPath(relative).parts
+                if not parts or any(part in ("", ".", "..") for part in parts):
+                    skipped.append(relative)
+                    continue
+                if any(part.lower() in protected for part in parts):
+                    skipped.append(relative)
+                    continue
+                destination = (ROOT / Path(*parts)).resolve()
+                if ROOT.resolve() not in destination.parents:
+                    skipped.append(relative)
+                    continue
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, destination.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+                updated.append(relative)
+        if not updated:
+            raise ValueError("Nie znaleziono plików do aktualizacji.")
+        return jsonify({"ok": True, "updated": updated, "skipped": skipped, "restart_required": "app.py" in updated})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": "Aktualizacja nie powiódł się: " + str(exc)}), 400
+
 
 @app.get("/")
 def index():
@@ -324,8 +389,8 @@ def start():
         parsed = inspect_workflow(body.get("workflow", ""))
         if parsed["unsupported"]:
             return jsonify({"ok": False, "error": "Workflow zawiera nieobsługiwane kroki.", "unsupported": parsed["unsupported"]}), 400
-        if not any(x["kind"] == "command" for x in parsed["plan"]):
-            raise ValueError("Brak obsługiwanych komend Swift/Xcode.")
+        if not any(x["kind"] in ("command", "theos_clone", "theos_make") for x in parsed["plan"]):
+            raise ValueError("Brak obsługiwanych komend Swift/Xcode/Theos.")
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
     jid = uuid.uuid4().hex[:12]
