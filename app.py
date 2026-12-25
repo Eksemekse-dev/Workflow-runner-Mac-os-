@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ipaddress, io, os, re, shlex, shutil, threading, time, uuid, urllib.request, zipfile
+import ipaddress, io, json, os, re, shlex, shutil, subprocess, threading, time, uuid, urllib.request, zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 import paramiko, yaml
@@ -423,6 +423,239 @@ def download(jid, index):
     if not path.is_file() or BUILDS.resolve() not in path.parents:
         abort(404)
     return send_file(path, as_attachment=True, download_name=artifact["name"])
+
+
+
+# --- Local GitHub workspace -------------------------------------------------
+LOCAL_REPOS = ROOT / "repositories"
+LOCAL_REPOS.mkdir(exist_ok=True)
+MAX_EDITOR_FILE = 1024 * 1024
+
+def run_local(args, cwd=None, timeout=60):
+    """Run a local executable without a shell; never return credential-bearing env."""
+    try:
+        result = subprocess.run(args, cwd=str(cwd) if cwd else None, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    except FileNotFoundError:
+        raise ValueError(f"Nie znaleziono programu: {args[0]}. Zainstaluj go i uruchom ponownie aplikację.")
+    except subprocess.TimeoutExpired:
+        raise ValueError("Przekroczono limit czasu operacji.")
+    if result.returncode:
+        message = (result.stderr or result.stdout or "Nieznany błąd").strip()
+        raise ValueError(message[-2500:])
+    return result.stdout.strip()
+
+def github_cli_ready():
+    if not shutil.which("gh"):
+        raise ValueError("Nie znaleziono GitHub CLI (gh). Zainstaluj GitHub CLI, a następnie uruchom ponownie aplikację.")
+    run_local(["gh", "auth", "status"], timeout=20)
+    return run_local(["gh", "api", "user", "--jq", ".login"], timeout=20)
+
+def safe_repo_name(value):
+    value = (value or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+", value):
+        raise ValueError("Nieprawidłowa nazwa lokalnego repozytorium.")
+    return value
+
+def local_repo_path(name):
+    name = safe_repo_name(name)
+    path = (LOCAL_REPOS / name).resolve()
+    if LOCAL_REPOS.resolve() not in path.parents or not (path / ".git").exists():
+        raise ValueError("Repozytorium nie istnieje w lokalnym workspace.")
+    return path
+
+def safe_project_file(repo_path, relative):
+    relative = (relative or "").replace("\\", "/")
+    pure = PurePosixPath(relative)
+    if not relative or pure.is_absolute() or any(p in ("", ".", "..") for p in pure.parts):
+        raise ValueError("Nieprawidłowa ścieżka pliku.")
+    target = repo_path.joinpath(*pure.parts)
+    resolved = target.resolve()
+    if repo_path.resolve() not in resolved.parents:
+        raise ValueError("Ścieżka wychodzi poza repozytorium.")
+    if target.is_symlink():
+        raise ValueError("Edytowanie dowiązań symbolicznych jest zablokowane.")
+    return target
+
+def project_workflows(repo_path):
+    found = []
+    workflow_dir = repo_path / ".github" / "workflows"
+    if workflow_dir.is_dir():
+        for path in sorted(workflow_dir.iterdir()):
+            if path.is_file() and path.suffix.lower() in (".yml", ".yaml") and not path.is_symlink():
+                try:
+                    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                    found.append({"name": str((data or {}).get("name") or path.name),
+                                  "path": path.relative_to(repo_path).as_posix()})
+                except Exception:
+                    found.append({"name": path.name + " (nie można odczytać YAML)", "path": path.relative_to(repo_path).as_posix()})
+    return found
+
+@app.get("/api/github/status")
+def github_status():
+    try:
+        login = github_cli_ready()
+        return jsonify({"ok": True, "authenticated": True, "login": login})
+    except Exception as exc:
+        return jsonify({"ok": True, "authenticated": False, "error": str(exc),
+                        "login_command": "gh auth login --web"})
+
+@app.get("/api/github/repos")
+def github_repositories():
+    try:
+        github_cli_ready()
+        items = []
+        for page in range(1, 6):
+            raw = run_local(["gh", "api", f"/user/repos?per_page=100&page={page}&sort=updated"], timeout=45)
+            batch = json.loads(raw)
+            if not batch:
+                break
+            for item in batch:
+                items.append({"full_name": item["full_name"], "private": item["private"],
+                              "description": item.get("description") or "",
+                              "default_branch": item.get("default_branch") or "main",
+                              "clone_url": item["clone_url"]})
+            if len(batch) < 100:
+                break
+        return jsonify({"ok": True, "repositories": items})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/projects/clone")
+def clone_project():
+    body = request.get_json(silent=True) or {}
+    full_name = (body.get("full_name") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
+        return jsonify({"ok": False, "error": "Nieprawidłowa nazwa owner/repo."}), 400
+    owner, name = full_name.split("/", 1)
+    target = LOCAL_REPOS / f"{owner}__{name.removesuffix('.git')}"
+    try:
+        github_cli_ready()
+        if target.exists():
+            return jsonify({"ok": False, "error": "To repozytorium jest już sklonowane."}), 409
+        run_local(["gh", "repo", "clone", full_name, str(target)], timeout=600)
+        return jsonify({"ok": True, "name": target.name, "workflows": project_workflows(target)})
+    except Exception as exc:
+        shutil.rmtree(target, ignore_errors=True)
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.get("/api/projects")
+def list_local_projects():
+    items = []
+    for path in sorted(LOCAL_REPOS.iterdir()):
+        if path.is_dir() and (path / ".git").exists() and not path.is_symlink():
+            try:
+                branch = run_local(["git", "branch", "--show-current"], cwd=path, timeout=10)
+                status = run_local(["git", "status", "--short"], cwd=path, timeout=10)
+                items.append({"name": path.name, "branch": branch, "dirty": bool(status),
+                              "workflows": project_workflows(path)})
+            except Exception:
+                continue
+    return jsonify({"ok": True, "projects": items})
+
+@app.get("/api/projects/<name>/tree")
+def project_tree(name):
+    try:
+        root = local_repo_path(name)
+        relative = request.args.get("path", "")
+        folder = root if not relative else safe_project_file(root, relative)
+        if not folder.is_dir():
+            raise ValueError("To nie jest katalog.")
+        entries = []
+        for item in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:500]:
+            if item.name == ".git" or item.is_symlink():
+                continue
+            entries.append({"name": item.name, "path": item.relative_to(root).as_posix(),
+                            "directory": item.is_dir()})
+        return jsonify({"ok": True, "entries": entries, "path": relative})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.get("/api/projects/<name>/file")
+def read_project_file(name):
+    try:
+        root = local_repo_path(name)
+        target = safe_project_file(root, request.args.get("path", ""))
+        if not target.is_file() or target.stat().st_size > MAX_EDITOR_FILE:
+            raise ValueError("Plik nie istnieje, nie jest zwykłym plikiem albo przekracza limit 1 MB.")
+        content = target.read_text(encoding="utf-8")
+        return jsonify({"ok": True, "path": request.args["path"], "content": content})
+    except UnicodeDecodeError:
+        return jsonify({"ok": False, "error": "Edytor obsługuje pliki tekstowe UTF-8."}), 400
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/projects/<name>/file")
+def save_project_file(name):
+    body = request.get_json(silent=True) or {}
+    try:
+        root = local_repo_path(name)
+        relative = body.get("path", "")
+        target = safe_project_file(root, relative)
+        content = body.get("content")
+        if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_EDITOR_FILE:
+            raise ValueError("Treść musi być tekstem UTF-8 o rozmiarze do 1 MB.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="")
+        return jsonify({"ok": True})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/projects/<name>/file/new")
+def create_project_file(name):
+    body = request.get_json(silent=True) or {}
+    try:
+        root = local_repo_path(name)
+        target = safe_project_file(root, body.get("path", ""))
+        if target.exists():
+            raise ValueError("Plik już istnieje.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+        return jsonify({"ok": True})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.get("/api/projects/<name>/git")
+def project_git_status(name):
+    try:
+        root = local_repo_path(name)
+        branch = run_local(["git", "branch", "--show-current"], cwd=root)
+        status = run_local(["git", "status", "--short"], cwd=root)
+        return jsonify({"ok": True, "branch": branch, "status": status,
+                        "workflows": project_workflows(root)})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/projects/<name>/pull")
+def pull_project(name):
+    try:
+        root = local_repo_path(name)
+        dirty = run_local(["git", "status", "--porcelain"], cwd=root)
+        if dirty:
+            raise ValueError("Masz lokalne zmiany. Zapisz je i wykonaj push albo commit przed Pull.")
+        output = run_local(["git", "pull", "--ff-only"], cwd=root, timeout=180)
+        return jsonify({"ok": True, "output": output or "Repozytorium jest aktualne."})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/projects/<name>/push")
+def push_project(name):
+    body = request.get_json(silent=True) or {}
+    message = (body.get("message") or "").strip()
+    if not message or len(message) > 200:
+        return jsonify({"ok": False, "error": "Podaj opis commita (1–200 znaków)."}), 400
+    try:
+        root = local_repo_path(name)
+        run_local(["git", "add", "-A"], cwd=root, timeout=60)
+        changed = run_local(["git", "status", "--porcelain"], cwd=root)
+        if not changed:
+            raise ValueError("Brak zmian do wysłania.")
+        run_local(["git", "commit", "-m", message], cwd=root, timeout=60)
+        output = run_local(["git", "push"], cwd=root, timeout=180)
+        return jsonify({"ok": True, "output": output or "Push zakończony."})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
 
 if __name__ == "__main__":
     print("LocalActions: http://127.0.0.1:5000 (LAN: http://<IP-WINDOWS>:5000)")
