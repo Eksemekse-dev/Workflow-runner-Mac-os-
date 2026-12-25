@@ -7,3 +7,7 @@
 @media(max-width:620px){.shell{padding:18px 14px 30px}.panel{padding:17px}.intro{padding:36px 0 20px}.label-row{align-items:flex-start;gap:8px;flex-direction:column}.actions{flex-direction:column}.button{width:100%}.section-heading{align-items:flex-start;gap:10px}}
 
 .connection-copy{color:#aab4c4;font-size:12px;margin:-8px 0 12px}.connection-copy code{color:#b7c8ff;background:#222b3c;padding:2px 5px;border-radius:4px}.connection-meta{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:#c0cce0;background:#0d121b;border:1px solid #303a4b;border-radius:9px;padding:11px 12px;margin-bottom:12px;overflow-wrap:anywhere}.connection-panel .button{display:block;margin-left:auto}
+
+.top-actions{display:flex;align-items:center;gap:10px}
+.top-actions .button{white-space:nowrap}
+@media(max-width:620px){.topbar{align-items:flex-start;gap:12px}.top-actions{flex-direction:column;align-items:flex-end}.top-actions .button{width:auto}}
