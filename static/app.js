@@ -246,6 +246,7 @@ async function loadProjects(selectName) {
     if (selectName && data.projects.some(p => p.name === selectName)) localProjects.value = selectName;
     selectedProject = localProjects.value;
     $("project-pull").disabled = $("project-push").disabled = !selectedProject;
+    $("new-file").disabled = !selectedProject;
     if (selectedProject) await loadProjectDetails();
     else { fileTree.textContent = "Brak sklonowanych projektów."; $("project-workflows").textContent = "—"; }
   } catch (e) { workspaceError(e.message); }
