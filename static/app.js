@@ -177,3 +177,21 @@ connectionButton.addEventListener("click", async () => {
   }
 });
 loadConnection();
+
+const updateButton = $("update-app");
+updateButton.addEventListener("click", async () => {
+  if (!confirm("Pobrać najnowsze pliki aplikacji z GitHuba? mac_connection.txt oraz lokalne buildy i repozytoria pozostaną bez zmian.")) return;
+  updateButton.disabled = true;
+  updateButton.textContent = "Aktualizuję…";
+  try {
+    const result = await api("/api/update", {});
+    alert("Zaktualizowano " + result.updated.length + " plików.\n" +
+      (result.restart_required ? "Wymagany restart: zatrzymaj Flask przez Ctrl+C i uruchom ponownie python app.py." : "Odświeżam stronę."));
+    if (!result.restart_required) location.reload();
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    updateButton.disabled = false;
+    updateButton.textContent = "↻ Aktualizuj aplikację";
+  }
+});
