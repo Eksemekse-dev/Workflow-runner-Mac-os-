@@ -161,6 +161,9 @@ def execute(repository, raw_workflow, jid):
             with lock: job["process"] = None
             if code != 0: raise RuntimeError(f"Komenda zakończyła się kodem {code}.")
         with lock:
+            if job["status"] == "stopping":
+                job["status"] = "stopped"
+                return
             job["artifacts"] = collect_artifacts(folder, jid)
         log(f"Znalezione artefakty: {len(job['artifacts'])}")
         with lock:
