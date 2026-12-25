@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10131b">
+  <title>LocalActions — macOS workflow runner</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="/"><span class="brand-icon">⌘</span><span>Local<span class="accent">Actions</span><small>MACOS WORKFLOW RUNNER</small></span></a>
+      <span class="local-pill"><i></i> LOCAL ONLY</span>
+    </header>
+
+    <main>
+      <section class="intro">
+        <div class="eyebrow">YOUR MAC. YOUR BUILDS.</div>
+        <h1>Build workflows <span>locally.</span></h1>
+        <p>Wklej repozytorium i workflow GitHub Actions. LocalActions sprawdzi kroki, uruchomi obsługiwane komendy na tym Macu i udostępni artefakty do pobrania.</p>
+      </section>
+
+      <section class="panel setup-panel">
+        <div class="section-heading"><div><span class="step-number">01</span><h2>Projekt i workflow</h2></div><span class="muted">Konfiguracja</span></div>
+        <label for="repository">GitHub repository URL</label>
+        <input id="repository" type="url" spellcheck="false" placeholder="https://github.com/owner/repository">
+        <div class="label-row"><label for="workflow">Workflow YAML</label><span class="muted">Obsługiwane: macOS + Swift / Xcode</span></div>
+        <textarea id="workflow" spellcheck="false" placeholder="name: Build macOS&#10;on: workflow_dispatch&#10;jobs:&#10;  build:&#10;    runs-on: macos-latest&#10;    steps:&#10;      - uses: actions/checkout@v4&#10;      - name: Build&#10;        run: swift build"></textarea>
+        <div class="actions">
+          <button id="analyze" class="button secondary">⌕ Analizuj workflow</button>
+          <button id="start" class="button primary" disabled>▶ Uruchom build</button>
+        </div>
+        <div id="analysis" class="analysis hidden"></div>
+        <p class="notice"><strong>Uwaga:</strong> to lokalny prototyp, nie pełny zamiennik GitHub Actions. Przed buildem sprawdź kod repozytorium. Kompilacja może uruchamiać skrypty projektu. Obsługiwane są tylko jawnie dozwolone komendy Swift/Xcode.</p>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading"><div><span class="step-number">02</span><h2>Build output</h2></div><span id="status" class="status">IDLE</span></div>
+        <div class="console-head"><span>TERMINAL</span><span id="job-id">NO ACTIVE BUILD</span></div>
+        <pre id="logs" class="console">Czekam na analizę workflow…</pre>
+        <div class="console-actions"><span id="log-count" class="muted">0 linii</span><button id="stop" class="button danger" disabled>■ Zatrzymaj</button></div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading"><div><span class="step-number">03</span><h2>Artefakty</h2></div><span class="muted">Pliki z lokalnego buildu</span></div>
+        <div id="artifacts" class="empty-state">Po zakończeniu buildu znalezione pliki pojawią się tutaj.</div>
+      </section>
+    </main>
+    <footer>LocalActions <span>•</span> Flask local server <span>•</span> 127.0.0.1</footer>
+  </div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
