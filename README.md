@@ -6,7 +6,7 @@ LocalActions runs the Flask web panel on Windows. The Mac is the build machine: 
 
 ### Windows
 - Python 3.10+
-- Git is not required on Windows; Git runs on the Mac.
+- Git for Windows and GitHub CLI (`gh`).
 - Network access to the Mac SSH server.
 
 ### Mac
@@ -22,6 +22,7 @@ cd Workflow-runner-Mac-os-
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+winget install --id GitHub.cli
 Copy-Item mac_connection.example.txt mac_connection.txt
 ```
 
@@ -33,6 +34,14 @@ PORT=2222
 USER=wsm
 PASSWORD=your-mac-password
 REMOTE_BASE=~/LocalActions
+```
+
+Authenticate GitHub CLI once (browser-based device authorization), then configure Git to use that login:
+
+```powershell
+gh auth login --web
+gh auth setup-git
+gh auth status
 ```
 
 Then start the panel:
@@ -63,15 +72,21 @@ Check the host-key fingerprint against the fingerprint shown directly on the Mac
 6. Artifact files are copied back into the Windows `builds/` directory using SCP.
 7. The browser downloads those local copies from Flask.
 
+## GitHub workspace
+
+The GitHub workspace uses the official GitHub CLI authentication on Windows. The app does not collect or display your GitHub password or token. After installing `gh`, run `gh auth login --web` in PowerShell and `gh auth setup-git`. The panel can then list repositories visible to the authenticated account (including private repositories), clone selected repositories into `repositories/`, browse and edit UTF-8 text files, create new files, detect `.github/workflows/*.yml` and `.yaml`, and run Git Pull/Push. Push creates a local commit using the message you enter. Configure your Git author identity with `git config --global user.name` and `git config --global user.email` if Git requests it. Local repositories and credentials are excluded from the updater.
+
+The editor limits text files to 1 MB and blocks path traversal and symlink edits. Pull is fast-forward-only and refuses to overwrite uncommitted changes. Review changes before pushing.
+
 ## Current limitations
 
 This is not a full GitHub Actions implementation. It accepts macOS jobs, a limited set of Swift/Xcode commands, and these explicit Theos steps: cloning the official Theos repository to `$HOME/theos`, setting `THEOS` for `make package FINALPACKAGE=1`, and recognizing `actions/upload-artifact` while collecting generated `.deb` packages. Other shell commands, arbitrary shell operators, environment expressions, matrices, secrets, caches, and job dependencies are not implemented. Existing remote repository folders are reused without automatically pulling changes.
 
-Run builds only for repositories whose code you trust. Build tools can execute project-provided scripts and plugins on the Mac. Keep the Flask server bound to localhost and do not expose it to your network.
+Run builds only for repositories whose code you trust. Build tools can execute project-provided scripts and plugins on the Mac. Keep the Flask server on a trusted private network. The interface is intended for local use; anyone who can reach the panel may be able to edit projects or push changes.
 
 ## In-app updater
 
-The “Aktualizuj aplikację” button downloads the latest `main` branch archive and replaces application files. It skips `mac_connection.txt`, `.venv`, `.git`, `builds`, `repositories`, and Python cache folders. If `app.py` changes, stop Flask with Ctrl+C and start it again with `python app.py`.
+The “Aktualizuj aplikację” button downloads the latest `main` branch archive and replaces application files. It skips `mac_connection.txt`, `.venv`, `.git`, `builds`, `repositories`, `gh` credentials, and Python cache folders. If `app.py` changes, stop Flask with Ctrl+C and start it again with `python app.py`.
 
 ## Password file
 
