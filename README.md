@@ -1,47 +1,84 @@
-# LocalActions — macOS workflow runner
+# LocalActions — Windows controller + remote Mac builder
 
-Lokalny prototyp runnera workflow GitHub Actions. Aplikacja Flask działa wyłącznie na `127.0.0.1`, analizuje YAML, klonuje wskazane repozytorium (jeśli nie ma lokalnej kopii), uruchamia ograniczony zestaw komend Swift/Xcode i udostępnia znalezione artefakty do pobrania.
+LocalActions runs the Flask web panel on Windows. The Mac is the build machine: repository operations and Swift/Xcode build commands run remotely over SSH, and generated artifacts are copied back to Windows over SFTP (the file-transfer subsystem of SSH).
 
-## Wymagania
+## Requirements
 
-- macOS
+### Windows
 - Python 3.10+
-- Git
-- Xcode lub Xcode Command Line Tools (zależnie od projektu)
+- Git is not required on Windows; Git runs on the Mac.
+- Network access to the Mac SSH server.
 
-## Uruchomienie
+### Mac
+- Remote Login (SSH) enabled.
+- SSH reachable at the configured host and port (example: port 2222).
+- Git, Xcode Command Line Tools and any project-specific build tools.
 
-```bash
+## Windows setup
+
+```powershell
 git clone https://github.com/Eksemekse-dev/Workflow-runner-Mac-os-.git
 cd Workflow-runner-Mac-os-
-python3 -m venv .venv
-source .venv/bin/activate
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+Copy-Item mac_connection.example.txt mac_connection.txt
+```
+
+Edit `mac_connection.txt`:
+
+```ini
+HOST=127.0.0.1
+PORT=2222
+USER=wsm
+PASSWORD=your-mac-password
+REMOTE_BASE=~/LocalActions
+```
+
+Then start the panel:
+
+```powershell
 python app.py
 ```
 
-Otwórz w przeglądarce: http://127.0.0.1:5000
+Open http://127.0.0.1:5000
 
-## Obsługiwany zakres prototypu
+## SSH host key
 
-- Workflow musi zawierać joby z `runs-on: macos-...`.
-- Obsługiwane komendy: `swift build`, `swift test` oraz wybrane polecenia `xcodebuild`.
-- `actions/checkout`, `actions/setup-python`, `actions/setup-node` i `maxim-lobanov/setup-xcode` są rozpoznawane, ale nie są wykonywane.
-- Nieobsługiwane akcje, skrypty i operatory powłoki są zgłaszane podczas analizy.
-- Repozytorium jest klonowane do katalogu `repositories/` tylko wtedy, gdy lokalna kopia nie istnieje. Istniejąca kopia nie jest automatycznie aktualizowana.
-- Artefakty `.dmg`, `.pkg`, `.ipa`, `.zip`, `.app` i `.xcarchive` są wykrywane po buildzie; katalogi aplikacji są pakowane do ZIP.
+Paramiko verifies the Mac's SSH host key and rejects unknown hosts. Before connecting from the app, connect once from Windows Terminal using the same host and port:
 
-## Ważne
+```powershell
+ssh -p 2222 wsm@127.0.0.1
+```
 
-To nie jest pełna implementacja GitHub Actions. Akcje `uses`, cache, macierze, sekrety, zmienne środowiskowe, zależności między jobami i pełna semantyka workflow nie są jeszcze obsługiwane.
+Check the host-key fingerprint against the fingerprint shown directly on the Mac. Accept only if it matches. This stores the host key in your Windows SSH known-hosts file, which Paramiko reads.
 
-Uruchamiaj buildy wyłącznie dla repozytoriów, których kodowi ufasz. Sam proces kompilacji może wykonywać kod dostarczony przez projekt (np. pluginy Swift Package Manager). Serwer jest ograniczony do loopback i nie powinien być wystawiany do sieci.
+## What happens during a build
 
-## Struktura
+1. The Windows panel reads connection settings from the local, ignored `mac_connection.txt`.
+2. The workflow YAML is inspected on Windows.
+3. LocalActions connects to the Mac over SSH.
+4. The repository is cloned into `REMOTE_BASE/repositories/owner__repo` if it is not already there.
+5. Supported Swift/Xcode commands execute on the Mac.
+6. Artifact files are copied back into the Windows `builds/` directory using SFTP.
+7. The browser downloads those local copies from Flask.
 
-- `app.py` — backend Flask, walidacja workflow, proces builda i pobieranie artefaktów
-- `templates/index.html` — interfejs
-- `static/style.css` — style
-- `static/app.js` — analiza, logi i status builda
-- `repositories/` — lokalne kopie repozytoriów
-- `builds/` — spakowane artefakty aplikacji
+## Current limitations
+
+This is not a full GitHub Actions implementation. The prototype only accepts macOS jobs and a limited set of `swift build`, `swift test`, and `xcodebuild` commands. Recognized `uses` actions are currently skipped; unsupported actions, shell operators, environment expressions, matrices, secrets, caches, and job dependencies are not implemented. Existing remote repository folders are reused without automatically pulling changes.
+
+Run builds only for repositories whose code you trust. Build tools can execute project-provided scripts and plugins on the Mac. Keep the Flask server bound to localhost and do not expose it to your network.
+
+## Password file
+
+`mac_connection.txt` contains a plaintext password. It is excluded by `.gitignore` and must never be committed or shared. Prefer SSH key authentication for regular use; the password field is provided for this initial prototype.
+
+## Project structure
+
+- `app.py` — Flask API, SSH connection, remote command execution and SFTP downloads
+- `templates/index.html` — web interface
+- `static/style.css` — styles
+- `static/app.js` — UI behavior and live logs
+- `mac_connection.example.txt` — sample connection configuration
+- `mac_connection.txt` — your private local connection settings (not tracked by Git)
+- `builds/` — artifacts downloaded from the Mac
