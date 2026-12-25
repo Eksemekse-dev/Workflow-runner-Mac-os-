@@ -28,8 +28,43 @@
         <button id="test-connection" class="button secondary">↔ Testuj połączenie SSH</button>
       </section>
 
+      <section class="panel workspace-panel">
+        <div class="section-heading"><div><span class="step-number">01</span><h2>GitHub workspace</h2></div><span id="gh-account" class="status">NIEZALOGOWANO</span></div>
+        <p class="connection-copy">Logowanie odbywa się przez GitHub CLI. Uruchom raz <code>gh auth login --web</code> w PowerShellu, a potem odśwież status.</p>
+        <div class="actions workspace-actions">
+          <button id="gh-status" class="button secondary">Sprawdź logowanie</button>
+          <button id="gh-refresh" class="button secondary">Pobierz repozytoria</button>
+        </div>
+        <div id="gh-error" class="muted workspace-message">Wymagany GitHub CLI (gh) i Git.</div>
+        <div class="workspace-columns">
+          <div>
+            <label for="gh-repositories">Repozytoria GitHub</label>
+            <select id="gh-repositories"><option value="">Najpierw pobierz repozytoria</option></select>
+            <button id="gh-clone" class="button primary" disabled>Klonuj wybrane repozytorium</button>
+            <label for="local-projects">Lokalne projekty</label>
+            <select id="local-projects"><option value="">Brak sklonowanych projektów</option></select>
+            <div class="project-actions">
+              <button id="project-pull" class="button secondary" disabled>Pull / Update</button>
+              <button id="project-push" class="button primary" disabled>Push to GitHub</button>
+            </div>
+            <label>Wykryte workflowy</label>
+            <div id="project-workflows" class="workflow-list">Wybierz lokalny projekt.</div>
+          </div>
+          <div class="editor-column">
+            <label>Pliki projektu</label>
+            <div id="file-tree" class="file-tree">Wybierz lokalny projekt.</div>
+            <div class="editor-toolbar">
+              <span id="editor-path">Nie wybrano pliku</span>
+              <button id="new-file" class="button secondary" disabled>Nowy plik</button>
+            </div>
+            <textarea id="file-editor" class="file-editor" spellcheck="false" placeholder="Wybierz plik z drzewa, aby go edytować…" disabled></textarea>
+            <button id="save-file" class="button primary" disabled>Zapisz plik lokalnie</button>
+          </div>
+        </div>
+      </section>
+
       <section class="panel setup-panel">
-        <div class="section-heading"><div><span class="step-number">01</span><h2>Projekt i workflow</h2></div><span class="muted">Konfiguracja</span></div>
+        <div class="section-heading"><div><span class="step-number">02</span><h2>Build i workflow</h2></div><span class="muted">Konfiguracja</span></div>
         <label for="repository">GitHub repository URL</label>
         <input id="repository" type="url" spellcheck="false" placeholder="https://github.com/owner/repository">
         <div class="label-row"><label for="workflow">Workflow YAML</label><span class="muted">Obsługiwane: macOS + Swift / Xcode</span></div>
