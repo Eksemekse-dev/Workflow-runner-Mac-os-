@@ -162,7 +162,8 @@ def remote_run(client, command, timeout=3600):
     return
 
 def remote_artifacts(client, remote_repo, jid):
-    remote_out = f"~/LocalActions-artifacts/{jid}"
+    home = client.open_sftp().normalize(".")
+    remote_out = home.rstrip("/") + f"/LocalActions-artifacts/{jid}"
     remote_run(client, "mkdir -p " + shlex.quote(remote_out))
     command = (
         "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
@@ -209,7 +210,11 @@ def execute(repository, raw_workflow, jid):
         with lock:
             job["ssh"] = client
         log(f"Połączono z Maciem: {cfg['username']}@{cfg['host']}:{cfg['port']}")
-        remote_base = cfg["remote_base"].rstrip("/")
+        home = client.open_sftp().normalize(".")
+        remote_base = cfg["remote_base"]
+        if remote_base.startswith("~/"):
+            remote_base = home.rstrip("/") + remote_base[1:]
+        remote_base = remote_base.rstrip("/")
         remote_repo = remote_base + "/repositories/" + owner + "__" + name
         remote_run(client, "mkdir -p " + shlex.quote(remote_base + "/repositories"))
         _, check_out, _ = client.exec_command("test -d " + shlex.quote(remote_repo + "/.git") + " && echo EXISTS || echo MISSING")
