@@ -3,6 +3,7 @@ import os, re, shlex, threading, time, uuid
 from pathlib import Path
 from urllib.parse import urlparse
 import paramiko, yaml
+from scp import SCPClient
 from flask import Flask, abort, jsonify, render_template, request, send_file
 
 ROOT = Path(__file__).resolve().parent
@@ -174,7 +175,7 @@ def remote_artifacts(client, remote_repo, jid):
     )
     _, stdout, _ = client.exec_command(command, timeout=120)
     found = stdout.read().decode("utf-8", errors="replace").splitlines()
-    sftp = client.open_sftp()
+    scp_client = SCPClient(client.get_transport())
     results = []
     try:
         for index, remote_path in enumerate(found[:100]):
@@ -192,10 +193,10 @@ def remote_artifacts(client, remote_repo, jid):
                 local_name = base
                 download_path = remote_path
             local_path = BUILDS / f"{jid}_{index}_{Path(local_name).name}"
-            sftp.get(download_path, str(local_path))
+            scp_client.get(download_path, str(local_path))
             results.append({"name": local_name, "path": str(local_path), "size": local_path.stat().st_size})
     finally:
-        sftp.close()
+        scp_client.close()
     return results
 
 def execute(repository, raw_workflow, jid):
