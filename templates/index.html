@@ -21,6 +21,13 @@
         <p>Wklej repozytorium i workflow GitHub Actions. LocalActions sprawdzi kroki, uruchomi obsługiwane komendy na tym Macu i udostępni artefakty do pobrania.</p>
       </section>
 
+      <section class="panel connection-panel">
+        <div class="section-heading"><div><span class="step-number">00</span><h2>Połączenie z Maciem</h2></div><span id="connection-status" class="status">SPRAWDZANIE</span></div>
+        <p class="connection-copy">Dane połączenia są odczytywane lokalnie z pliku <code>mac_connection.txt</code>. Hasło nie trafia do przeglądarki.</p>
+        <div class="connection-meta" id="connection-meta">Wczytywanie konfiguracji…</div>
+        <button id="test-connection" class="button secondary">↔ Testuj połączenie SSH</button>
+      </section>
+
       <section class="panel setup-panel">
         <div class="section-heading"><div><span class="step-number">01</span><h2>Projekt i workflow</h2></div><span class="muted">Konfiguracja</span></div>
         <label for="repository">GitHub repository URL</label>
