@@ -130,7 +130,9 @@ def inspect_workflow(raw):
                 command = line.strip()
                 if not command or command.startswith('#'):
                     continue
-                if command in ('set -e', 'set -eu', 'set -o pipefail', 'set -euo pipefail'):
+                if command in ('set -e', 'set -eu', 'set -o pipefail', 'set -euo pipefail', 'then', 'fi'):
+                    continue
+                if re.fullmatch(r'if\\s+!?\\s*command\\s+-v\\s+ldid(?:\\s+[^;]+)?;?\\s*then', command):
                     continue
                 try:
                     args = shlex.split(command, comments=True, posix=True)
@@ -249,7 +251,7 @@ def execute(repository, raw_workflow, jid):
         parsed = inspect_workflow(raw_workflow)
         if parsed["unsupported"]:
             raise ValueError("Workflow ma nieobsługiwane kroki: " + " | ".join(parsed["unsupported"]))
-        if not any(x["kind"] in ("command", "theos_clone", "theos_make") for x in parsed["plan"]):
+        if not any(x["kind"] in ("command", "theos_clone", "theos_make", "brew_install_ldid", "ldid_sign") for x in parsed["plan"]):
             raise ValueError("Nie znaleziono obsługiwanej komendy Swift/Xcode/Theos.")
         client, cfg = connect_mac()
         with lock:
