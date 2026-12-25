@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, re, shlex, threading, time, uuid
+import ipaddress, os, re, shlex, threading, time, uuid
 from pathlib import Path
 from urllib.parse import urlparse
 import paramiko, yaml
@@ -22,12 +22,30 @@ def log(message):
         job["logs"].append(str(message))
         job["logs"] = job["logs"][-4000:]
 
+def _is_private_or_loopback_ip(value):
+    address = ipaddress.ip_address(value)
+    return address.is_loopback or (
+        isinstance(address, ipaddress.IPv4Address)
+        and any(address in network for network in (
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+        ))
+    )
+
+
 @app.before_request
-def local_only():
-    if request.remote_addr not in ("127.0.0.1", "::1"):
+def local_network_only():
+    # Allow localhost and private IPv4 LAN clients (for example, an iPhone
+    # connected to the same home router). Public internet addresses are denied.
+    try:
+        client_ip = ipaddress.ip_address(request.remote_addr or "")
+        host = request.host.rsplit(":", 1)[0].strip("[]").lower()
+        allowed_client = _is_private_or_loopback_ip(str(client_ip))
+        allowed_host = host == "localhost" or _is_private_or_loopback_ip(host)
+    except ValueError:
         abort(403)
-    host = request.host.split(":")[0].strip("[]").lower()
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    if not allowed_client or not allowed_host:
         abort(403)
 
 def read_connection():
@@ -345,5 +363,5 @@ def download(jid, index):
     return send_file(path, as_attachment=True, download_name=artifact["name"])
 
 if __name__ == "__main__":
-    print("LocalActions: http://127.0.0.1:5000")
-    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+    print("LocalActions: http://127.0.0.1:5000 (LAN: http://<IP-WINDOWS>:5000)")
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
