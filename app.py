@@ -37,7 +37,7 @@ def github_repo(value):
     if parsed.scheme != "https" or parsed.hostname not in ("github.com", "www.github.com") or len(parts) != 2:
         raise ValueError("Podaj URL w formacie https://github.com/wlasciciel/repozytorium.")
     owner, name = parts
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner + "/" + name):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
         raise ValueError("Niepoprawna nazwa repozytorium.")
     name = name.removesuffix(".git")
     return owner, name, f"https://github.com/{owner}/{name}.git"
