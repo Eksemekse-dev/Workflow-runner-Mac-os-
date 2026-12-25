@@ -65,9 +65,13 @@ Check the host-key fingerprint against the fingerprint shown directly on the Mac
 
 ## Current limitations
 
-This is not a full GitHub Actions implementation. The prototype only accepts macOS jobs and a limited set of `swift build`, `swift test`, and `xcodebuild` commands. Recognized `uses` actions are currently skipped; unsupported actions, shell operators, environment expressions, matrices, secrets, caches, and job dependencies are not implemented. Existing remote repository folders are reused without automatically pulling changes.
+This is not a full GitHub Actions implementation. It accepts macOS jobs, a limited set of Swift/Xcode commands, and these explicit Theos steps: cloning the official Theos repository to `$HOME/theos`, setting `THEOS` for `make package FINALPACKAGE=1`, and recognizing `actions/upload-artifact` while collecting generated `.deb` packages. Other shell commands, arbitrary shell operators, environment expressions, matrices, secrets, caches, and job dependencies are not implemented. Existing remote repository folders are reused without automatically pulling changes.
 
 Run builds only for repositories whose code you trust. Build tools can execute project-provided scripts and plugins on the Mac. Keep the Flask server bound to localhost and do not expose it to your network.
+
+## In-app updater
+
+The “Aktualizuj aplikację” button downloads the latest `main` branch archive and replaces application files. It skips `mac_connection.txt`, `.venv`, `.git`, `builds`, `repositories`, and Python cache folders. If `app.py` changes, stop Flask with Ctrl+C and start it again with `python app.py`.
 
 ## Password file
 
