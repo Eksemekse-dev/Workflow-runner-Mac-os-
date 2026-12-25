@@ -1,6 +1,6 @@
 # LocalActions — Windows controller + remote Mac builder
 
-LocalActions runs the Flask web panel on Windows. The Mac is the build machine: repository operations and Swift/Xcode build commands run remotely over SSH, and generated artifacts are copied back to Windows over SFTP (the file-transfer subsystem of SSH).
+LocalActions runs the Flask web panel on Windows. The Mac is the build machine: repository operations and Swift/Xcode build commands run remotely over SSH, and generated artifacts are copied back to Windows using SCP.
 
 ## Requirements
 
@@ -60,7 +60,7 @@ Check the host-key fingerprint against the fingerprint shown directly on the Mac
 3. LocalActions connects to the Mac over SSH.
 4. The repository is cloned into `REMOTE_BASE/repositories/owner__repo` if it is not already there.
 5. Supported Swift/Xcode commands execute on the Mac.
-6. Artifact files are copied back into the Windows `builds/` directory using SFTP.
+6. Artifact files are copied back into the Windows `builds/` directory using SCP.
 7. The browser downloads those local copies from Flask.
 
 ## Current limitations
@@ -75,7 +75,7 @@ Run builds only for repositories whose code you trust. Build tools can execute p
 
 ## Project structure
 
-- `app.py` — Flask API, SSH connection, remote command execution and SFTP downloads
+- `app.py` — Flask API, SSH connection, remote command execution and SCP downloads
 - `templates/index.html` — web interface
 - `static/style.css` — styles
 - `static/app.js` — UI behavior and live logs
