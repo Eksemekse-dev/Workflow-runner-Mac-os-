@@ -162,7 +162,8 @@ def remote_run(client, command, timeout=3600):
     return
 
 def remote_artifacts(client, remote_repo, jid):
-    home = client.open_sftp().normalize(".")
+    _, home_stream, _ = client.exec_command("printf %s \"$HOME\"")
+    home = home_stream.read().decode("utf-8", errors="replace").strip()
     remote_out = home.rstrip("/") + f"/LocalActions-artifacts/{jid}"
     remote_run(client, "mkdir -p " + shlex.quote(remote_out))
     command = (
