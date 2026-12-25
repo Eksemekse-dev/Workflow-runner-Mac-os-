@@ -195,3 +195,147 @@ updateButton.addEventListener("click", async () => {
     updateButton.textContent = "↻ Aktualizuj aplikację";
   }
 });
+
+
+// GitHub-backed local workspace. Authentication is delegated to GitHub CLI;
+// no GitHub password or access token is exposed to browser JavaScript.
+const ghAccount = $("gh-account"), ghRepos = $("gh-repositories"), localProjects = $("local-projects");
+const ghError = $("gh-error"), fileTree = $("file-tree"), editor = $("file-editor");
+let selectedProject = "", selectedFile = "";
+async function workspaceApi(path, body) {
+  const response = await fetch(path, {method: body ? "POST" : "GET",
+    headers: body ? {"Content-Type":"application/json"} : {},
+    body: body ? JSON.stringify(body) : undefined});
+  const data = await response.json();
+  if (!response.ok || data.ok === false) throw new Error(data.error || "Operacja nie powiodła się.");
+  return data;
+}
+function workspaceError(message) { ghError.textContent = message; ghError.className = "workspace-message bad"; }
+async function checkGithub() {
+  try {
+    const data = await workspaceApi("/api/github/status");
+    ghAccount.textContent = data.authenticated ? "@" + data.login : "NIEZALOGOWANO";
+    ghAccount.className = "status " + (data.authenticated ? "success" : "failed");
+    ghError.textContent = data.authenticated ? "Połączono z GitHubem jako " + data.login : (data.error + " Uruchom: gh auth login --web");
+    ghError.className = "workspace-message";
+  } catch (e) { workspaceError(e.message); }
+}
+async function loadGithubRepos() {
+  try {
+    await checkGithub();
+    const data = await workspaceApi("/api/github/repos");
+    ghRepos.replaceChildren();
+    data.repositories.forEach(r => {
+      const option = document.createElement("option");
+      option.value = r.full_name; option.textContent = r.full_name + (r.private ? " · private" : " · public");
+      ghRepos.append(option);
+    });
+    $("gh-clone").disabled = !data.repositories.length;
+    ghError.textContent = "Pobrano " + data.repositories.length + " repozytoriów.";
+  } catch (e) { workspaceError(e.message); }
+}
+async function loadProjects(selectName) {
+  try {
+    const data = await workspaceApi("/api/projects");
+    localProjects.replaceChildren();
+    data.projects.forEach(p => {
+      const o = document.createElement("option"); o.value = p.name;
+      o.textContent = p.name.replace("__", "/") + " · " + p.branch + (p.dirty ? " · zmiany" : "");
+      localProjects.append(o);
+    });
+    if (selectName && data.projects.some(p => p.name === selectName)) localProjects.value = selectName;
+    selectedProject = localProjects.value;
+    $("project-pull").disabled = $("project-push").disabled = !selectedProject;
+    if (selectedProject) await loadProjectDetails();
+    else { fileTree.textContent = "Brak sklonowanych projektów."; $("project-workflows").textContent = "—"; }
+  } catch (e) { workspaceError(e.message); }
+}
+async function loadProjectDetails() {
+  if (!selectedProject) return;
+  const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/git");
+  const wf = $("project-workflows"); wf.replaceChildren();
+  if (!data.workflows.length) wf.textContent = "Nie znaleziono .github/workflows/*.yml lub *.yaml.";
+  data.workflows.forEach(w => {
+    const b = document.createElement("button"); b.className = "workflow-entry";
+    b.textContent = w.name + " · " + w.path;
+    b.addEventListener("click", async () => {
+      repo.value = "https://github.com/" + selectedProject.replace("__", "/");
+      const f = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file?path=" + encodeURIComponent(w.path));
+      workflow.value = f.content; invalidate(); window.scrollTo({top: $("workflow").getBoundingClientRect().top + window.scrollY - 30, behavior:"smooth"});
+    });
+    wf.append(b);
+  });
+  await loadTree("");
+}
+async function loadTree(path) {
+  const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/tree?path=" + encodeURIComponent(path));
+  fileTree.replaceChildren();
+  if (!data.entries.length) fileTree.textContent = "(pusty katalog)";
+  data.entries.forEach(entry => {
+    const b = document.createElement("button"); b.className = "tree-entry" + (entry.directory ? " folder" : "");
+    b.textContent = (entry.directory ? "▸ " : "· ") + entry.name;
+    b.addEventListener("click", async () => {
+      if (entry.directory) await loadTree(entry.path);
+      else await openProjectFile(entry.path);
+    });
+    fileTree.append(b);
+  });
+  if (path) {
+    const back = document.createElement("button"); back.className = "tree-entry"; back.textContent = "← ..";
+    back.addEventListener("click", () => loadTree(path.split("/").slice(0,-1).join("/")));
+    fileTree.prepend(back);
+  }
+}
+async function openProjectFile(path) {
+  const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file?path=" + encodeURIComponent(path));
+  selectedFile = path; $("editor-path").textContent = path; editor.value = data.content;
+  editor.disabled = false; $("save-file").disabled = false;
+}
+$("gh-status").addEventListener("click", checkGithub);
+$("gh-refresh").addEventListener("click", loadGithubRepos);
+$("gh-clone").addEventListener("click", async () => {
+  const fullName = ghRepos.value; if (!fullName) return;
+  $("gh-clone").disabled = true;
+  try { const data = await workspaceApi("/api/projects/clone", {full_name:fullName}); await loadProjects(data.name); }
+  catch(e) { workspaceError(e.message); }
+  finally { $("gh-clone").disabled = false; }
+});
+localProjects.addEventListener("change", async () => {
+  selectedProject = localProjects.value; selectedFile = "";
+  $("project-pull").disabled = $("project-push").disabled = !selectedProject;
+  await loadProjectDetails();
+});
+$("save-file").addEventListener("click", async () => {
+  try {
+    await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file", {path:selectedFile, content:editor.value});
+    ghError.textContent = "Zapisano lokalnie: " + selectedFile;
+    await loadProjects(selectedProject);
+    await openProjectFile(selectedFile);
+  } catch(e) { workspaceError(e.message); }
+});
+$("new-file").addEventListener("click", async () => {
+  const path = prompt("Ścieżka nowego pliku, np. Sources/NewFile.swift:");
+  if (!path) return;
+  try {
+    await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file/new", {path});
+    await loadTree(path.split("/").slice(0,-1).join("/"));
+    await openProjectFile(path);
+  } catch(e) { workspaceError(e.message); }
+});
+$("project-pull").addEventListener("click", async () => {
+  try {
+    const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/pull", {});
+    workspaceError(data.output || "Pull zakończony."); await loadProjects(selectedProject);
+  } catch(e) { workspaceError(e.message); }
+});
+$("project-push").addEventListener("click", async () => {
+  const message = prompt("Opis commita (np. Update app interface):");
+  if (!message) return;
+  try {
+    const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/push", {message});
+    workspaceError(data.output || "Push zakończony."); await loadProjects(selectedProject);
+  } catch(e) { workspaceError(e.message); }
+});
+$("new-file").disabled = true;
+localProjects.addEventListener("change", () => { $("new-file").disabled = !selectedProject; });
+checkGithub(); loadProjects();
