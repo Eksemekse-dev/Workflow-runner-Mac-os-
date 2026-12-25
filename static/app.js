@@ -291,6 +291,7 @@ async function openProjectFile(path) {
   selectedFile = path; $("editor-path").textContent = path; editor.value = data.content;
   editor.disabled = false; $("save-file").disabled = false;
 }
+$("gh-login-help").addEventListener("click", () => alert("1. Otwórz PowerShell w folderze projektu.\n2. Jeśli nie masz GitHub CLI: winget install --id GitHub.cli\n3. Zamknij i otwórz PowerShell ponownie.\n4. Uruchom: gh auth login --web\n5. Po zalogowaniu uruchom: gh auth setup-git\n6. Wróć do panelu i kliknij Pobierz repozytoria."));
 $("gh-status").addEventListener("click", checkGithub);
 $("gh-refresh").addEventListener("click", loadGithubRepos);
 $("gh-clone").addEventListener("click", async () => {
