@@ -1,20 +1,18 @@
 from __future__ import annotations
-import os, re, shlex, subprocess, threading, time, uuid, zipfile
+import os, re, shlex, threading, time, uuid
 from pathlib import Path
 from urllib.parse import urlparse
-import yaml
+import paramiko, yaml
 from flask import Flask, abort, jsonify, render_template, request, send_file
 
 ROOT = Path(__file__).resolve().parent
-REPOS = ROOT / "repositories"
 BUILDS = ROOT / "builds"
-REPOS.mkdir(exist_ok=True)
+CONFIG_FILE = ROOT / "mac_connection.txt"
 BUILDS.mkdir(exist_ok=True)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 lock = threading.RLock()
-job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None,
-       "process": None, "started_at": None, "finished_at": None}
+job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None, "ssh": None, "channel": None, "started_at": None, "finished_at": None}
 ALLOWED = {"swift": {"build", "test"}, "xcodebuild": {"build", "test", "archive", "-version", "-showsdks"}}
 KNOWN_ACTIONS = ("actions/checkout@", "actions/setup-python@", "actions/setup-node@", "maxim-lobanov/setup-xcode@")
 
@@ -30,6 +28,40 @@ def local_only():
     host = request.host.split(":")[0].strip("[]").lower()
     if host not in ("127.0.0.1", "localhost", "::1"):
         abort(403)
+
+def read_connection():
+    if not CONFIG_FILE.is_file():
+        raise ValueError("Brak mac_connection.txt. Utwórz go na podstawie mac_connection.example.txt.")
+    values = {}
+    for raw in CONFIG_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip().upper()] = value.strip()
+    required = ("HOST", "PORT", "USER", "PASSWORD")
+    missing = [key for key in required if not values.get(key)]
+    if missing:
+        raise ValueError("Brak ustawień w mac_connection.txt: " + ", ".join(missing))
+    try:
+        port = int(values["PORT"])
+    except ValueError:
+        raise ValueError("PORT musi być liczbą.")
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT musi mieścić się w zakresie 1–65535.")
+    remote_base = values.get("REMOTE_BASE", "~/LocalActions")
+    if not remote_base.startswith("/") and not remote_base.startswith("~/"):
+        raise ValueError("REMOTE_BASE musi być ścieżką absolutną albo zaczynać się od ~/")
+    return {"host": values["HOST"], "port": port, "username": values["USER"], "password": values["PASSWORD"], "remote_base": remote_base}
+
+def connect_mac():
+    cfg = read_connection()
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    client.connect(hostname=cfg["host"], port=cfg["port"], username=cfg["username"], password=cfg["password"],
+                   timeout=12, banner_timeout=12, auth_timeout=12, look_for_keys=False, allow_agent=False)
+    return client, cfg
 
 def github_repo(value):
     parsed = urlparse((value or "").strip())
@@ -67,7 +99,7 @@ def inspect_workflow(raw):
             if "uses" in step:
                 action = str(step["uses"])
                 if action.startswith(KNOWN_ACTIONS):
-                    plan.append({"job": str(jid), "name": step.get("name", action), "kind": "action", "note": "Akcja rozpoznana, ale pomijana przez lokalny prototyp."})
+                    plan.append({"job": str(jid), "name": step.get("name", action), "kind": "action", "note": "Akcja rozpoznana, ale nie jest wykonywana jako GitHub Action."})
                 else:
                     unsupported.append(f"{jid}, krok {number}: nieobsługiwana akcja {action}.")
                 continue
@@ -90,100 +122,161 @@ def inspect_workflow(raw):
                 if binary not in ALLOWED or len(args) < 2 or args[1] not in ALLOWED[binary]:
                     unsupported.append(f"{jid}, krok {number}: komenda poza obsługiwanym zakresem: {command}")
                     continue
-                if any(op in command for op in (";", "&&", "||", "|", ">", "<", "$(")):
+                if any(op in command for op in (";", "&&", "||", "|", ">", "<", "$(", chr(96))):
                     unsupported.append(f"{jid}, krok {number}: operatory powłoki nie są obsługiwane.")
                     continue
                 plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "command", "args": args, "display": command})
     return {"name": str(data.get("name", "GitHub Actions workflow")), "plan": plan, "unsupported": unsupported}
 
-def collect_artifacts(folder, jid):
+def remote_run(client, command, timeout=3600):
+    log("$ " + command)
+    _, stdout, _ = client.exec_command(command, timeout=timeout, get_pty=False)
+    channel = stdout.channel
+    channel.set_combine_stderr(True)
+    with lock:
+        job["channel"] = channel
+    last_data = time.time()
+    while True:
+        with lock:
+            stopping = job["status"] == "stopping"
+        if stopping:
+            channel.close()
+            raise InterruptedError("Build zatrzymany przez użytkownika.")
+        if channel.recv_ready():
+            chunk = channel.recv(65536)
+            if chunk:
+                last_data = time.time()
+                for line in chunk.decode("utf-8", errors="replace").splitlines():
+                    log(line)
+        if channel.exit_status_ready() and not channel.recv_ready():
+            break
+        if time.time() - last_data > timeout:
+            channel.close()
+            raise TimeoutError("Przekroczono limit czasu komendy SSH.")
+        time.sleep(0.08)
+    code = channel.recv_exit_status()
+    with lock:
+        job["channel"] = None
+    if code != 0:
+        raise RuntimeError(f"Zdalna komenda zakończyła się kodem {code}.")
+    return
+
+def remote_artifacts(client, remote_repo, jid):
+    remote_out = f"~/LocalActions-artifacts/{jid}"
+    remote_run(client, "mkdir -p " + shlex.quote(remote_out))
+    command = (
+        "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
+        "-type f \\( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.ipa' -o -iname '*.zip' \\) -print; "
+        "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
+        "-type d \\( -name '*.app' -o -name '*.xcarchive' \\) -print"
+    )
+    _, stdout, _ = client.exec_command(command, timeout=120)
+    found = stdout.read().decode("utf-8", errors="replace").splitlines()
+    sftp = client.open_sftp()
     results = []
-    suffixes = {".dmg", ".pkg", ".ipa", ".zip"}
-    ignored = {".git", "node_modules", ".venv", "__pycache__"}
-    for current, dirs, files in os.walk(folder):
-        dirs[:] = [d for d in dirs if d not in ignored]
-        for filename in files:
-            path = Path(current) / filename
-            if path.suffix.lower() in suffixes:
-                results.append({"name": path.name, "path": str(path), "size": path.stat().st_size})
-        for dirname in list(dirs):
-            path = Path(current) / dirname
-            if path.suffix.lower() in (".app", ".xcarchive"):
-                dirs.remove(dirname)
-                archive = BUILDS / f"{jid}_{dirname}.zip"
-                with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for item in path.rglob("*"):
-                        if item.is_file():
-                            zf.write(item, item.relative_to(path.parent))
-                results.append({"name": archive.name, "path": str(archive), "size": archive.stat().st_size})
-    return results[:100]
+    try:
+        for index, remote_path in enumerate(found[:100]):
+            remote_path = remote_path.strip()
+            if not remote_path:
+                continue
+            base = remote_path.rstrip("/").split("/")[-1]
+            is_bundle = base.endswith(".app") or base.endswith(".xcarchive")
+            if is_bundle:
+                local_name = base + ".zip"
+                remote_file = remote_out + "/" + str(index) + "_" + local_name
+                remote_run(client, "ditto -c -k --sequesterRsrc --keepParent " + shlex.quote(remote_path) + " " + shlex.quote(remote_file), timeout=600)
+                download_path = remote_file
+            else:
+                local_name = base
+                download_path = remote_path
+            local_path = BUILDS / f"{jid}_{index}_{Path(local_name).name}"
+            sftp.get(download_path, str(local_path))
+            results.append({"name": local_name, "path": str(local_path), "size": local_path.stat().st_size})
+    finally:
+        sftp.close()
+    return results
 
 def execute(repository, raw_workflow, jid):
-    process = None
+    client = None
     try:
         owner, name, clone_url = github_repo(repository)
         parsed = inspect_workflow(raw_workflow)
         if parsed["unsupported"]:
             raise ValueError("Workflow ma nieobsługiwane kroki: " + " | ".join(parsed["unsupported"]))
-        commands = [x for x in parsed["plan"] if x["kind"] == "command"]
-        if not commands:
+        if not any(x["kind"] == "command" for x in parsed["plan"]):
             raise ValueError("Nie znaleziono obsługiwanej komendy Swift/Xcode.")
-        folder = REPOS / f"{owner}__{name}"
-        if folder.exists() and not (folder / ".git").exists():
-            raise ValueError("Folder repozytorium istnieje, ale nie jest repozytorium Git.")
-        if not folder.exists():
-            log(f"$ git clone --depth 1 {clone_url}")
-            result = subprocess.run(["git", "clone", "--depth", "1", clone_url, str(folder)], capture_output=True, text=True, timeout=300)
-            if result.stdout: log(result.stdout.rstrip())
-            if result.stderr: log(result.stderr.rstrip())
-            if result.returncode: raise RuntimeError(f"git clone zakończył się kodem {result.returncode}.")
+        client, cfg = connect_mac()
+        with lock:
+            job["ssh"] = client
+        log(f"Połączono z Maciem: {cfg['username']}@{cfg['host']}:{cfg['port']}")
+        remote_base = cfg["remote_base"].rstrip("/")
+        remote_repo = remote_base + "/repositories/" + owner + "__" + name
+        remote_run(client, "mkdir -p " + shlex.quote(remote_base + "/repositories"))
+        _, check_out, _ = client.exec_command("test -d " + shlex.quote(remote_repo + "/.git") + " && echo EXISTS || echo MISSING")
+        check = check_out.read().decode("utf-8", errors="replace").strip()
+        if check == "MISSING":
+            remote_run(client, "git clone --depth 1 " + shlex.quote(clone_url) + " " + shlex.quote(remote_repo), timeout=600)
         else:
-            log(f"Używam istniejącej kopii repozytorium: {folder}")
+            log("Repozytorium istnieje na Macu — używam istniejącej kopii.")
         log(f"Workflow: {parsed['name']}")
-        log("Wykonywane są wyłącznie zatwierdzone komendy Swift/Xcode; akcje uses są pomijane.")
+        log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
         for step in parsed["plan"]:
             if step["kind"] == "action":
                 log(f"[POMINIĘTO] {step['name']}: {step['note']}")
                 continue
             with lock:
-                if job["status"] == "stopping": raise InterruptedError("Build zatrzymany.")
-            args = step["args"]
-            log("$ " + " ".join(shlex.quote(x) for x in args))
-            process = subprocess.Popen(args, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-            with lock: job["process"] = process
-            for line in process.stdout:
-                log(line.rstrip())
-                with lock:
-                    if job["status"] == "stopping":
-                        process.terminate()
-                        break
-            code = process.wait()
-            with lock: job["process"] = None
-            if code != 0: raise RuntimeError(f"Komenda zakończyła się kodem {code}.")
+                if job["status"] == "stopping":
+                    raise InterruptedError("Build zatrzymany przez użytkownika.")
+            command = "cd " + shlex.quote(remote_repo) + " && " + " ".join(shlex.quote(x) for x in step["args"])
+            remote_run(client, command, timeout=3600)
+        artifacts = remote_artifacts(client, remote_repo, jid)
         with lock:
-            if job["status"] == "stopping":
-                job["status"] = "stopped"
-                return
-            job["artifacts"] = collect_artifacts(folder, jid)
-        log(f"Znalezione artefakty: {len(job['artifacts'])}")
-        with lock:
-            if job["status"] != "stopping": job["status"] = "success"
+            job["artifacts"] = artifacts
+            if job["status"] != "stopping":
+                job["status"] = "success"
+        log(f"Pobrano artefakty na Windows: {len(artifacts)}")
     except InterruptedError as exc:
         log(str(exc))
-        with lock: job["status"] = "stopped"
+        with lock:
+            job["status"] = "stopped"
     except Exception as exc:
         log("ERROR: " + str(exc))
         with lock:
             job["error"] = str(exc)
             job["status"] = "failed"
     finally:
+        if client:
+            client.close()
         with lock:
-            job["process"] = None
+            job["ssh"] = None
+            job["channel"] = None
             job["finished_at"] = time.time()
 
 @app.get("/")
 def index():
     return render_template("index.html")
+
+@app.get("/api/connection")
+def connection_status():
+    try:
+        cfg = read_connection()
+        return jsonify({"configured": True, "host": cfg["host"], "port": cfg["port"], "username": cfg["username"]})
+    except Exception as exc:
+        return jsonify({"configured": False, "error": str(exc)})
+
+@app.post("/api/test-connection")
+def test_connection():
+    client = None
+    try:
+        client, cfg = connect_mac()
+        _, stdout, _ = client.exec_command("printf 'SSH connection OK\\n'; whoami; sw_vers -productVersion", timeout=30)
+        output = stdout.read().decode("utf-8", errors="replace")
+        return jsonify({"ok": True, "host": cfg["host"], "port": cfg["port"], "output": output})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        if client:
+            client.close()
 
 @app.post("/api/analyze")
 def analyze():
@@ -201,6 +294,7 @@ def start():
         if job["status"] in ("running", "stopping"):
             return jsonify({"ok": False, "error": "Build już trwa."}), 409
     try:
+        read_connection()
         github_repo(body.get("repository", ""))
         parsed = inspect_workflow(body.get("workflow", ""))
         if parsed["unsupported"]:
@@ -211,14 +305,15 @@ def start():
         return jsonify({"ok": False, "error": str(exc)}), 400
     jid = uuid.uuid4().hex[:12]
     with lock:
-        job.update({"id": jid, "status": "running", "logs": [], "artifacts": [], "error": None, "process": None, "started_at": time.time(), "finished_at": None})
+        job.update({"id": jid, "status": "running", "logs": [], "artifacts": [], "error": None,
+                    "ssh": None, "channel": None, "started_at": time.time(), "finished_at": None})
     threading.Thread(target=execute, args=(body["repository"], body["workflow"], jid), daemon=True).start()
     return jsonify({"ok": True, "job_id": jid})
 
 @app.get("/api/status")
 def status():
     with lock:
-        return jsonify({k: v for k, v in job.items() if k != "process"})
+        return jsonify({k: v for k, v in job.items() if k not in ("ssh", "channel")})
 
 @app.post("/api/stop")
 def stop():
@@ -226,17 +321,20 @@ def stop():
         if job["status"] != "running":
             return jsonify({"ok": False, "error": "Nie ma aktywnego buildu."}), 409
         job["status"] = "stopping"
-        process = job["process"]
-    if process and process.poll() is None: process.terminate()
+        channel = job["channel"]
+    if channel:
+        channel.close()
     return jsonify({"ok": True})
 
 @app.get("/download/<jid>/<int:index>")
 def download(jid, index):
     with lock:
-        if job["id"] != jid or index < 0 or index >= len(job["artifacts"]): abort(404)
+        if job["id"] != jid or index < 0 or index >= len(job["artifacts"]):
+            abort(404)
         artifact = job["artifacts"][index]
     path = Path(artifact["path"]).resolve()
-    if not path.is_file() or (REPOS not in path.parents and BUILDS not in path.parents): abort(404)
+    if not path.is_file() or BUILDS.resolve() not in path.parents:
+        abort(404)
     return send_file(path, as_attachment=True, download_name=artifact["name"])
 
 if __name__ == "__main__":
