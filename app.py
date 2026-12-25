@@ -128,33 +128,48 @@ def inspect_workflow(raw):
                 continue
             for line_no, line in enumerate(script.splitlines(), 1):
                 command = line.strip()
-                if not command or command.startswith("#"):
+                if not command or command.startswith('#'):
+                    continue
+                if command in ('set -e', 'set -eu', 'set -o pipefail', 'set -euo pipefail'):
                     continue
                 try:
-                    args = shlex.split(command)
-                except ValueError:
-                    unsupported.append(f"{jid}, krok {number}, linia {line_no}: nie można odczytać komendy.")
+                    args = shlex.split(command, comments=True, posix=True)
+                except ValueError as exc:
+                    unsupported.append(f'{jid}, krok {number}, linia {line_no}: błędna składnia powłoki ({exc}).')
                     continue
                 if not args:
                     continue
                 binary = Path(args[0]).name
-                if (len(args) == 5 and args[:3] == ["git", "clone", "--recursive"]
-                        and args[3] == "https://github.com/theos/theos.git" and args[4] == "$HOME/theos"):
-                    plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "theos_clone", "display": command})
+                item = {'job': str(jid), 'name': step.get('name', f'Krok {number}'), 'display': command}
+                if len(args) == 5 and args[:3] == ['git', 'clone', '--recursive'] and args[3] == 'https://github.com/theos/theos.git' and args[4] == '$HOME/theos':
+                    plan.append({**item, 'kind': 'theos_clone'})
                     continue
-                if re.fullmatch(r"""echo\s+["']?THEOS=\$HOME/theos["']?\s*>>\s*\$GITHUB_ENV""", command):
-                    plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "theos_env", "display": command})
+                if command.startswith('echo ') and 'THEOS=$HOME/theos' in command and '$GITHUB_ENV' in command:
+                    plan.append({**item, 'kind': 'theos_env'})
                     continue
-                if args == ["make", "package", "FINALPACKAGE=1"]:
-                    plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "theos_make", "display": command})
+                if args in (['export', 'THEOS=$HOME/theos'], ['export', 'THEOS=${HOME}/theos']):
+                    plan.append({**item, 'kind': 'theos_env'})
                     continue
-                if any(op in command for op in (";", "&&", "||", "|", ">", "<", "$(", chr(96))):
-                    unsupported.append(f"{jid}, krok {number}: operatory powłoki nie są obsługiwane.")
+                if args == ['make', 'package', 'FINALPACKAGE=1']:
+                    plan.append({**item, 'kind': 'theos_make'})
+                    continue
+                if args == ['brew', 'install', 'ldid']:
+                    plan.append({**item, 'kind': 'brew_install_ldid'})
+                    continue
+                if len(args) >= 2 and args[0] == 'ldid' and args[1] == '-S' and len(args) <= 3:
+                    target = args[-1] if len(args) == 3 else ''
+                    if target and not target.startswith('-') and re.fullmatch(r'[A-Za-z0-9_./-]+', target):
+                        plan.append({**item, 'kind': 'ldid_sign', 'target': target})
+                    else:
+                        unsupported.append(f'{jid}, krok {number}, linia {line_no}: ldid -S wymaga ścieżki pliku.')
+                    continue
+                if any(op in command for op in (';', '&&', '||', '|', '>', '<', '$(', chr(96))):
+                    unsupported.append(f'{jid}, krok {number}, linia {line_no}: złożone operatory powłoki nie są obsługiwane.')
                     continue
                 if binary not in ALLOWED or len(args) < 2 or args[1] not in ALLOWED[binary]:
-                    unsupported.append(f"{jid}, krok {number}: komenda poza obsługiwanym zakresem: {command}")
+                    unsupported.append(f'{jid}, krok {number}, linia {line_no}: nieobsługiwana komenda: {command}')
                     continue
-                plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "command", "args": args, "display": command})
+                plan.append({**item, 'kind': 'command', 'args': args})
     return {"name": str(data.get("name", "GitHub Actions workflow")), "plan": plan, "unsupported": unsupported}
 
 def remote_run(client, command, timeout=3600):
@@ -264,6 +279,12 @@ def execute(repository, raw_workflow, jid):
                 continue
             if step["kind"] == "theos_make":
                 remote_run(client, 'cd ' + shlex.quote(remote_repo) + ' && export THEOS="$HOME/theos" && make package FINALPACKAGE=1', timeout=3600)
+                continue
+            if step["kind"] == "brew_install_ldid":
+                remote_run(client, "brew list ldid >/dev/null 2>&1 || brew install ldid", timeout=900)
+                continue
+            if step["kind"] == "ldid_sign":
+                remote_run(client, "cd " + shlex.quote(remote_repo) + " && ldid -S " + shlex.quote(step["target"]), timeout=120)
                 continue
             if step["kind"] == "action":
                 log(f"[POMINIĘTO] {step['name']}: {step['note']}")
