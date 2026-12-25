@@ -138,9 +138,6 @@ def inspect_workflow(raw):
                 if not args:
                     continue
                 binary = Path(args[0]).name
-                if binary not in ALLOWED or len(args) < 2 or args[1] not in ALLOWED[binary]:
-                    unsupported.append(f"{jid}, krok {number}: komenda poza obsługiwanym zakresem: {command}")
-                    continue
                 if (len(args) == 5 and args[:3] == ["git", "clone", "--recursive"]
                         and args[3] == "https://github.com/theos/theos.git" and args[4] == "$HOME/theos"):
                     plan.append({"job": str(jid), "name": step.get("name", f"Krok {number}"), "kind": "theos_clone", "display": command})
@@ -339,7 +336,7 @@ def update_app():
             raise ValueError("Nie znaleziono plików do aktualizacji.")
         return jsonify({"ok": True, "updated": updated, "skipped": skipped, "restart_required": "app.py" in updated})
     except Exception as exc:
-        return jsonify({"ok": False, "error": "Aktualizacja nie powiódł się: " + str(exc)}), 400
+        return jsonify({"ok": False, "error": "Aktualizacja nie powiodła się: " + str(exc)}), 400
 
 
 @app.get("/")
