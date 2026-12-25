@@ -131,3 +131,49 @@ function formatSize(bytes) {
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
   return (bytes / 1024 / 1024).toFixed(1) + " MB";
 }
+
+const connectionButton = $("test-connection");
+async function loadConnection() {
+  const status = $("connection-status");
+  const meta = $("connection-meta");
+  try {
+    const response = await fetch("/api/connection");
+    const data = await response.json();
+    if (data.configured) {
+      status.textContent = "CONFIGURED";
+      status.className = "status success";
+      meta.textContent = data.username + "@" + data.host + ":" + data.port;
+      connectionButton.disabled = false;
+    } else {
+      status.textContent = "NOT CONFIGURED";
+      status.className = "status failed";
+      meta.textContent = data.error;
+      connectionButton.disabled = true;
+    }
+  } catch (error) {
+    status.textContent = "ERROR";
+    status.className = "status failed";
+    meta.textContent = error.message;
+    connectionButton.disabled = true;
+  }
+}
+connectionButton.addEventListener("click", async () => {
+  connectionButton.disabled = true;
+  connectionButton.textContent = "Łączenie…";
+  const status = $("connection-status"), meta = $("connection-meta");
+  try {
+    const data = await api("/api/test-connection", {});
+    status.textContent = "CONNECTED";
+    status.className = "status success";
+    meta.textContent = data.username || (data.host + ":" + data.port);
+    $("logs").textContent = data.output || "SSH connection OK";
+  } catch (error) {
+    status.textContent = "CONNECTION FAILED";
+    status.className = "status failed";
+    meta.textContent = error.message;
+  } finally {
+    connectionButton.disabled = false;
+    connectionButton.textContent = "↔ Testuj połączenie SSH";
+  }
+});
+loadConnection();
