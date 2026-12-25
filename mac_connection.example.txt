@@ -1,0 +1,6 @@
+# Skopiuj ten plik jako mac_connection.txt i wpisz dane swojego Maca
+HOST=127.0.0.1
+PORT=2222
+USER=wsm
+PASSWORD=WPISZ_HASLO_MACA
+REMOTE_BASE=~/LocalActions
