@@ -13,7 +13,10 @@ BUILDS.mkdir(exist_ok=True)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 lock = threading.RLock()
-job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None, "ssh": None, "channel": None, "started_at": None, "finished_at": None}
+job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None, "ssh": None, "channel": None, "started_at": None, "finished_at": None,
+       "steps": [], "workflow_name": None, "repository": None}
+history = []  # zakończone uruchomienia (w pamięci, do restartu aplikacji)
+current_step = None
 ALLOWED = {"swift": {"build", "test"}, "xcodebuild": {"build", "test", "archive", "-version", "-showsdks"}}
 KNOWN_ACTIONS = ("actions/checkout@", "actions/setup-python@", "actions/setup-node@", "maxim-lobanov/setup-xcode@", "actions/upload-artifact@")
 
@@ -21,6 +24,31 @@ def log(message):
     with lock:
         job["logs"].append(str(message))
         job["logs"] = job["logs"][-4000:]
+        if current_step is not None:
+            current_step["logs"] = (current_step["logs"] + [str(message)])[-1500:]
+
+def new_step(job_name, name, command=""):
+    return {"job": job_name, "name": name, "command": command, "status": "queued",
+            "logs": [], "started_at": None, "finished_at": None}
+
+def begin_step(index):
+    """Zamyka poprzedni krok jako udany i rozpoczyna wskazany."""
+    global current_step
+    with lock:
+        end_step("success")
+        current_step = job["steps"][index]
+        current_step.update(status="running", started_at=time.time())
+
+def end_step(result):
+    global current_step
+    with lock:
+        if current_step is not None:
+            if current_step["status"] == "running":
+                current_step.update(status=result, finished_at=time.time())
+            current_step = None
+
+def snapshot():
+    return {k: v for k, v in job.items() if k not in ("ssh", "channel")}
 
 def _is_private_or_loopback_ip(value):
     address = ipaddress.ip_address(value)
@@ -253,6 +281,12 @@ def execute(repository, raw_workflow, jid):
             raise ValueError("Workflow ma nieobsługiwane kroki: " + " | ".join(parsed["unsupported"]))
         if not any(x["kind"] in ("command", "theos_clone", "theos_make", "brew_install_ldid", "ldid_sign") for x in parsed["plan"]):
             raise ValueError("Nie znaleziono obsługiwanej komendy Swift/Xcode/Theos.")
+        with lock:
+            job["workflow_name"] = parsed["name"]
+            job["steps"] = ([new_step(parsed["plan"][0]["job"], "Przygotowanie (SSH i repozytorium)")]
+                            + [new_step(x["job"], str(x["name"]), x.get("display", "")) for x in parsed["plan"]]
+                            + [new_step(parsed["plan"][-1]["job"], "Pobieranie artefaktów")])
+        begin_step(0)
         client, cfg = connect_mac()
         with lock:
             job["ssh"] = client
@@ -272,7 +306,8 @@ def execute(repository, raw_workflow, jid):
             log("Repozytorium istnieje na Macu — używam istniejącej kopii.")
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
-        for step in parsed["plan"]:
+        for index, step in enumerate(parsed["plan"], 1):
+            begin_step(index)
             if step["kind"] == "theos_clone":
                 remote_run(client, 'if [ ! -d "$HOME/theos/.git" ]; then git clone --recursive https://github.com/theos/theos.git "$HOME/theos"; else echo "Theos already exists"; fi', timeout=900)
                 continue
@@ -290,27 +325,34 @@ def execute(repository, raw_workflow, jid):
                 continue
             if step["kind"] == "action":
                 log(f"[POMINIĘTO] {step['name']}: {step['note']}")
+                end_step("skipped")
                 continue
             with lock:
                 if job["status"] == "stopping":
                     raise InterruptedError("Build zatrzymany przez użytkownika.")
             command = "cd " + shlex.quote(remote_repo) + " && " + " ".join(shlex.quote(x) for x in step["args"])
             remote_run(client, command, timeout=3600)
+        begin_step(len(job["steps"]) - 1)
         artifacts = remote_artifacts(client, remote_repo, jid)
         with lock:
             job["artifacts"] = artifacts
             if job["status"] != "stopping":
                 job["status"] = "success"
         log(f"Pobrano artefakty na Windows: {len(artifacts)}")
+        end_step("success")
     except InterruptedError as exc:
         log(str(exc))
+        end_step("cancelled")
         with lock:
             job["status"] = "stopped"
     except Exception as exc:
         log("ERROR: " + str(exc))
         with lock:
+            stopped = job["status"] == "stopping"
+        end_step("cancelled" if stopped else "failure")
+        with lock:
             job["error"] = str(exc)
-            job["status"] = "failed"
+            job["status"] = "stopped" if stopped else "failed"
     finally:
         if client:
             client.close()
@@ -318,6 +360,11 @@ def execute(repository, raw_workflow, jid):
             job["ssh"] = None
             job["channel"] = None
             job["finished_at"] = time.time()
+            for step in job["steps"]:
+                if step["status"] == "queued":
+                    step["status"] = "skipped"
+            history.insert(0, snapshot())
+            del history[20:]
 
 @app.post("/api/update")
 def update_app():
@@ -416,14 +463,38 @@ def start():
     jid = uuid.uuid4().hex[:12]
     with lock:
         job.update({"id": jid, "status": "running", "logs": [], "artifacts": [], "error": None,
-                    "ssh": None, "channel": None, "started_at": time.time(), "finished_at": None})
+                    "ssh": None, "channel": None, "started_at": time.time(), "finished_at": None,
+                    "steps": [], "workflow_name": parsed["name"],
+                    "repository": "/".join(github_repo(body["repository"])[:2])})
     threading.Thread(target=execute, args=(body["repository"], body["workflow"], jid), daemon=True).start()
     return jsonify({"ok": True, "job_id": jid})
 
 @app.get("/api/status")
 def status():
     with lock:
-        return jsonify({k: v for k, v in job.items() if k not in ("ssh", "channel")})
+        return jsonify(snapshot())
+
+@app.get("/api/runs")
+def runs():
+    with lock:
+        items = list(history)
+        if job["status"] in ("running", "stopping"):
+            items.insert(0, snapshot())
+        keys = ("id", "status", "workflow_name", "repository", "started_at", "finished_at")
+        return jsonify({"ok": True, "runs": [{k: r.get(k) for k in keys} for r in items]})
+
+@app.get("/api/runs/<jid>")
+def run_detail(jid):
+    with lock:
+        run = find_run(jid)
+        if not run:
+            abort(404)
+        return jsonify(run)
+
+def find_run(jid):
+    if job["id"] == jid:
+        return snapshot()
+    return next((r for r in history if r["id"] == jid), None)
 
 @app.post("/api/stop")
 def stop():
@@ -439,9 +510,10 @@ def stop():
 @app.get("/download/<jid>/<int:index>")
 def download(jid, index):
     with lock:
-        if job["id"] != jid or index < 0 or index >= len(job["artifacts"]):
+        run = find_run(jid)
+        if not run or index < 0 or index >= len(run["artifacts"]):
             abort(404)
-        artifact = job["artifacts"][index]
+        artifact = run["artifacts"][index]
     path = Path(artifact["path"]).resolve()
     if not path.is_file() or BUILDS.resolve() not in path.parents:
         abort(404)

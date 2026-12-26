@@ -1,7 +1,9 @@
 const $ = (id) => document.getElementById(id);
-const repo = $("repository"), workflow = $("workflow");
-const analyzeButton = $("analyze"), startButton = $("start"), stopButton = $("stop");
-let analyzed = false, poller = null, lastLogCount = 0;
+const repo = $("repository"), yamlBox = $("workflow-yaml");
+const startButton = $("start"), stopButton = $("stop");
+const localProjects = $("local-projects"), fileTree = $("file-tree"), editor = $("file-editor");
+let selectedProject = "", selectedFile = "", selectedWorkflow = "";
+let openRun = "", poller = null, analysisNo = 0;
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -10,334 +12,354 @@ async function api(path, body) {
     body: body ? JSON.stringify(body) : undefined
   });
   const data = await response.json();
-  if (!response.ok || data.ok === false) throw new Error(data.error || "Wystąpił błąd.");
+  if (!response.ok || data.ok === false) throw new Error(data.error || "Operacja nie powiodła się.");
   return data;
 }
-function currentInput() { return {repository: repo.value.trim(), workflow: workflow.value}; }
-function invalidate() { analyzed = false; startButton.disabled = true; $("analysis").classList.add("hidden"); }
-repo.addEventListener("input", invalidate);
-workflow.addEventListener("input", invalidate);
+const projectUrl = (suffix) => "/api/projects/" + encodeURIComponent(selectedProject) + suffix;
 
-analyzeButton.addEventListener("click", async () => {
-  analyzeButton.disabled = true;
-  analyzeButton.textContent = "Analizuję…";
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function flash(message, bad) {
+  const box = $("flash");
+  box.textContent = message;
+  box.className = "flash" + (bad ? " bad" : "");
+  clearTimeout(box.timer);
+  if (!bad) box.timer = setTimeout(() => box.classList.add("hidden"), 6000);
+}
+const fail = (error) => flash(error.message, true);
+const on = (id, handler) => $(id).addEventListener("click", () => Promise.resolve(handler()).catch(fail));
+
+/* zakładki */
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
+  ["actions", "code", "settings"].forEach(v => $("view-" + v).classList.toggle("hidden", v !== name));
+}
+document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => showTab(t.dataset.tab)));
+
+/* workflow */
+function markActive(button) {
+  document.querySelectorAll("#view-actions .side-item").forEach(b => b.classList.toggle("active", b === button));
+}
+function showWorkflowView() {
+  openRun = "";
+  $("run-view").classList.add("hidden");
+  $("workflow-view").classList.remove("hidden");
+  loadRuns().catch(fail);
+}
+function invalidate() {
+  analysisNo++;
+  startButton.disabled = true;
+  $("analysis").replaceChildren();
+}
+repo.addEventListener("input", invalidate);
+yamlBox.addEventListener("input", invalidate);
+
+async function analyze() {
+  invalidate();
+  const current = analysisNo, box = $("analysis");
   try {
-    const data = await api("/api/analyze", currentInput());
-    const box = $("analysis");
-    box.replaceChildren();
-    const title = document.createElement("strong");
-    title.className = "ok";
-    title.textContent = "✓ " + data.name + " — " + data.repository;
-    box.append(title);
-    const count = document.createElement("p");
-    count.textContent = "Plan: " + data.plan.length + " kroków, w tym " + data.plan.filter(x => x.kind === "command").length + " komend do wykonania.";
-    box.append(count);
+    const data = await api("/api/analyze", {repository: repo.value.trim(), workflow: yamlBox.value});
+    if (current !== analysisNo) return;
     if (data.unsupported.length) {
-      const warning = document.createElement("p");
-      warning.className = "bad";
-      warning.textContent = "Wykryto nieobsługiwane kroki:";
-      box.append(warning);
-      const list = document.createElement("ul");
-      data.unsupported.forEach(item => { const li = document.createElement("li"); li.textContent = item; list.append(li); });
-      box.append(list);
-      analyzed = false;
+      const list = el("ul", "bad");
+      data.unsupported.forEach(item => list.append(el("li", "", item)));
+      box.append(el("p", "bad", "Nie można uruchomić, nieobsługiwane kroki:"), list);
     } else {
-      const ok = document.createElement("p");
-      ok.className = "ok";
-      ok.textContent = "Workflow mieści się w obsługiwanym zakresie. Przed uruchomieniem upewnij się, że ufasz kodowi repozytorium.";
-      box.append(ok);
-      analyzed = true;
+      box.append(el("p", "ok", "✓ Gotowy do uruchomienia: " + data.plan.length + " kroków."));
+      startButton.disabled = false;
     }
-    box.classList.remove("hidden");
-    startButton.disabled = !analyzed;
-  } catch (error) { showError(error.message); }
-  finally { analyzeButton.disabled = false; analyzeButton.textContent = "⌕ Analizuj workflow"; }
+  } catch (error) {
+    if (current === analysisNo) box.append(el("p", "bad", error.message));
+  }
+}
+on("analyze", analyze);
+
+async function selectWorkflow(item, button) {
+  const file = await api(projectUrl("/file?path=" + encodeURIComponent(item.path)));
+  selectedWorkflow = item.path;
+  markActive(button);
+  $("wf-title").textContent = item.name;
+  $("wf-path").textContent = item.path;
+  repo.value = "https://github.com/" + selectedProject.replace("__", "/");
+  yamlBox.value = file.content;
+  $("yaml-box").open = false;
+  $("editor-card").classList.remove("hidden");
+  showWorkflowView();
+  await analyze();
+}
+on("custom-workflow", () => {
+  selectedWorkflow = "";
+  markActive($("custom-workflow"));
+  $("wf-title").textContent = "Własny workflow";
+  $("wf-path").textContent = "Wklej YAML i kliknij Analizuj.";
+  yamlBox.value = "";
+  invalidate();
+  $("editor-card").classList.remove("hidden");
+  $("yaml-box").open = true;
+  showWorkflowView();
 });
 
-startButton.addEventListener("click", async () => {
+on("start", async () => {
   startButton.disabled = true;
   try {
-    const data = await api("/api/start", currentInput());
-    $("job-id").textContent = "JOB " + data.job_id;
-    $("logs").textContent = "Uruchamiam…";
-    lastLogCount = 0;
-    stopButton.disabled = false;
-    setStatus("RUNNING");
-    beginPolling();
-  } catch (error) { showError(error.message); startButton.disabled = false; }
+    const data = await api("/api/start", {repository: repo.value.trim(), workflow: yamlBox.value});
+    await showRun(data.job_id);
+  } finally { startButton.disabled = false; }
 });
-stopButton.addEventListener("click", async () => {
-  stopButton.disabled = true;
-  try { await api("/api/stop", {}); }
-  catch (error) { showError(error.message); }
-});
+on("stop", () => api("/api/stop", {}));
+on("back", showWorkflowView);
 
-function showError(message) {
-  const box = $("analysis");
-  box.replaceChildren();
-  const p = document.createElement("p");
-  p.className = "bad"; p.textContent = message;
-  box.append(p); box.classList.remove("hidden");
+/* uruchomienia */
+function duration(start, end) {
+  if (!start) return "";
+  const s = Math.max(0, Math.round((end || Date.now() / 1000) - start));
+  return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s";
 }
-function setStatus(status) {
-  const el = $("status"); el.textContent = status;
-  el.className = "status " + status.toLowerCase();
+async function loadRuns() {
+  const {runs} = await api("/api/runs");
+  const root = $("runs"); root.replaceChildren();
+  $("run-count").textContent = runs.length + " uruchomień";
+  if (!runs.length) root.append(el("div", "empty", "Brak uruchomień. Wybierz workflow i kliknij „Run workflow”."));
+  runs.forEach(run => {
+    const row = el("button", "row"), info = el("span", "grow");
+    info.append(el("b", "", run.workflow_name), el("span", "muted", run.repository + " · " + new Date(run.started_at * 1000).toLocaleString("pl-PL")));
+    row.append(el("span", "icon " + run.status), info, el("span", "muted", duration(run.started_at, run.finished_at)));
+    row.addEventListener("click", () => showRun(run.id).catch(fail));
+    root.append(row);
+  });
 }
-function beginPolling() {
-  if (poller) clearInterval(poller);
-  poller = setInterval(refreshStatus, 1000); refreshStatus();
+async function showRun(id) {
+  openRun = id;
+  $("workflow-view").classList.add("hidden");
+  $("run-view").classList.remove("hidden");
+  ["steps", "graph", "artifacts"].forEach(x => $(x).replaceChildren());
+  await refreshRun();
 }
-async function refreshStatus() {
+const isActive = (run) => ["running", "stopping"].includes(run.status);
+async function refreshRun() {
+  clearTimeout(poller);
+  const id = openRun;
+  if (!id) return;
   try {
-    const data = await api("/api/status");
-    const logs = data.logs || [];
-    if (logs.length !== lastLogCount) {
-      $("logs").textContent = logs.join("\n") || "Brak logów.";
-      $("logs").scrollTop = $("logs").scrollHeight;
-      lastLogCount = logs.length;
-      $("log-count").textContent = logs.length + " linii";
-    }
-    setStatus((data.status || "idle").toUpperCase());
-    stopButton.disabled = !["running", "stopping"].includes(data.status);
-    if (["success", "failed", "stopped"].includes(data.status)) {
-      clearInterval(poller); poller = null;
-      startButton.disabled = false; renderArtifacts(data);
-    }
-  } catch (error) { $("logs").textContent += "\nBłąd odczytu statusu: " + error.message; }
+    const run = await api("/api/runs/" + encodeURIComponent(id));
+    if (id !== openRun) return;
+    renderRun(run);
+    if (isActive(run)) poller = setTimeout(refreshRun, 1000);
+  } catch (error) {
+    fail(error);
+    if (id === openRun) poller = setTimeout(refreshRun, 3000);
+  }
 }
-function renderArtifacts(data) {
+function combined(statuses) {
+  return ["running", "failure", "cancelled", "queued"].find(s => statuses.includes(s)) || "success";
+}
+function renderRun(run) {
+  $("run-icon").className = "icon " + run.status;
+  $("run-title").textContent = run.workflow_name;
+  $("job-id").textContent = run.repository + " · #" + run.id + " · " + run.status + " · " + duration(run.started_at, run.finished_at);
+  stopButton.classList.toggle("hidden", !isActive(run));
+  stopButton.disabled = run.status !== "running";
+  const graph = $("graph"); graph.replaceChildren();
+  [...new Set(run.steps.map(s => s.job))].forEach(name => {
+    const node = el("div", "node");
+    node.append(el("span", "icon " + combined(run.steps.filter(s => s.job === name).map(s => s.status))), el("b", "", name));
+    graph.append(node);
+  });
+  const root = $("steps");
+  run.steps.forEach((step, i) => {
+    let box = root.children[i];
+    if (!box) {
+      box = el("details", "step");
+      const head = el("summary");
+      head.append(el("span"), el("span", "grow"), el("span", "muted"));
+      box.append(head, el("pre"));
+      root.append(box);
+    }
+    const [icon, name, time] = box.firstChild.children;
+    icon.className = "icon " + step.status;
+    name.textContent = step.name + (step.command && step.command !== step.name ? "  —  " + step.command : "");
+    time.textContent = duration(step.started_at, step.finished_at);
+    // rozwijaj tylko przy zmianie stanu, żeby nie nadpisywać wyboru użytkownika
+    if (box.dataset.status !== step.status) {
+      box.open = ["running", "failure"].includes(step.status);
+      box.dataset.status = step.status;
+    }
+    const pre = box.lastChild, text = step.logs.join("\n") || "Brak logów.";
+    if (pre.textContent !== text) {
+      const bottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
+      pre.textContent = text;
+      if (bottom) pre.scrollTop = pre.scrollHeight;
+    }
+  });
+  $("log-count").textContent = run.logs.length + " linii logów";
+  renderArtifacts(run);
+}
+function renderArtifacts(run) {
   const root = $("artifacts"); root.replaceChildren();
-  const items = data.artifacts || [];
-  if (!items.length) {
-    root.className = "empty-state";
-    root.textContent = data.status === "success" ? "Build zakończony. Nie znaleziono plików .dmg, .pkg, .ipa, .zip, .app ani .xcarchive." : "Nie ma artefaktów do pobrania.";
+  if (!run.artifacts.length) {
+    root.append(el("div", "empty", isActive(run) ? "Pojawią się po zakończeniu buildu." : "Brak artefaktów."));
     return;
   }
-  root.className = "";
-  items.forEach((item, index) => {
-    const row = document.createElement("div"); row.className = "artifact";
-    const info = document.createElement("div");
-    const name = document.createElement("div"); name.className = "artifact-name"; name.textContent = item.name;
-    const size = document.createElement("div"); size.className = "artifact-size"; size.textContent = formatSize(item.size);
-    info.append(name, size);
-    const link = document.createElement("a"); link.className = "download";
-    link.href = "/download/" + data.id + "/" + index; link.textContent = "Pobierz ↓";
-    row.append(info, link); root.append(row);
+  run.artifacts.forEach((item, index) => {
+    const row = el("div", "row");
+    const link = el("a", "artifact-link", "Pobierz");
+    link.href = "/download/" + run.id + "/" + index;
+    row.append(el("span", "grow", "📦 " + item.name), el("span", "muted", formatSize(item.size)), link);
+    root.append(row);
   });
 }
 function formatSize(bytes) {
-  if (!Number.isFinite(bytes)) return "";
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
   return (bytes / 1024 / 1024).toFixed(1) + " MB";
 }
 
-const connectionButton = $("test-connection");
-async function loadConnection() {
-  const status = $("connection-status");
-  const meta = $("connection-meta");
-  try {
-    const response = await fetch("/api/connection");
-    const data = await response.json();
-    if (data.configured) {
-      status.textContent = "CONFIGURED";
-      status.className = "status success";
-      meta.textContent = data.username + "@" + data.host + ":" + data.port;
-      connectionButton.disabled = false;
-    } else {
-      status.textContent = "NOT CONFIGURED";
-      status.className = "status failed";
-      meta.textContent = data.error;
-      connectionButton.disabled = true;
-    }
-  } catch (error) {
-    status.textContent = "ERROR";
-    status.className = "status failed";
-    meta.textContent = error.message;
-    connectionButton.disabled = true;
-  }
-}
-connectionButton.addEventListener("click", async () => {
-  connectionButton.disabled = true;
-  connectionButton.textContent = "Łączenie…";
-  const status = $("connection-status"), meta = $("connection-meta");
-  try {
-    const data = await api("/api/test-connection", {});
-    status.textContent = "CONNECTED";
-    status.className = "status success";
-    meta.textContent = data.username || (data.host + ":" + data.port);
-    $("logs").textContent = data.output || "SSH connection OK";
-  } catch (error) {
-    status.textContent = "CONNECTION FAILED";
-    status.className = "status failed";
-    meta.textContent = error.message;
-  } finally {
-    connectionButton.disabled = false;
-    connectionButton.textContent = "↔ Testuj połączenie SSH";
-  }
-});
-loadConnection();
-
-const updateButton = $("update-app");
-updateButton.addEventListener("click", async () => {
-  if (!confirm("Pobrać najnowsze pliki aplikacji z GitHuba? mac_connection.txt oraz lokalne buildy i repozytoria pozostaną bez zmian.")) return;
-  updateButton.disabled = true;
-  updateButton.textContent = "Aktualizuję…";
-  try {
-    const result = await api("/api/update", {});
-    alert("Zaktualizowano " + result.updated.length + " plików.\n" +
-      (result.restart_required ? "Wymagany restart: zatrzymaj Flask przez Ctrl+C i uruchom ponownie python app.py." : "Odświeżam stronę."));
-    if (!result.restart_required) location.reload();
-  } catch (error) {
-    alert(error.message);
-  } finally {
-    updateButton.disabled = false;
-    updateButton.textContent = "↻ Aktualizuj aplikację";
-  }
-});
-
-
-// GitHub-backed local workspace. Authentication is delegated to GitHub CLI;
-// no GitHub password or access token is exposed to browser JavaScript.
-const ghAccount = $("gh-account"), ghRepos = $("gh-repositories"), localProjects = $("local-projects");
-const ghError = $("gh-error"), fileTree = $("file-tree"), editor = $("file-editor");
-let selectedProject = "", selectedFile = "";
-async function workspaceApi(path, body) {
-  const response = await fetch(path, {method: body ? "POST" : "GET",
-    headers: body ? {"Content-Type":"application/json"} : {},
-    body: body ? JSON.stringify(body) : undefined});
-  const data = await response.json();
-  if (!response.ok || data.ok === false) throw new Error(data.error || "Operacja nie powiodła się.");
-  return data;
-}
-function workspaceError(message) { ghError.textContent = message; ghError.className = "workspace-message bad"; }
-async function checkGithub() {
-  try {
-    const data = await workspaceApi("/api/github/status");
-    ghAccount.textContent = data.authenticated ? "@" + data.login : "NIEZALOGOWANO";
-    ghAccount.className = "status " + (data.authenticated ? "success" : "failed");
-    ghError.textContent = data.authenticated ? "Połączono z GitHubem jako " + data.login : (data.error + " Uruchom: gh auth login --web");
-    ghError.className = "workspace-message";
-  } catch (e) { workspaceError(e.message); }
-}
-async function loadGithubRepos() {
-  try {
-    await checkGithub();
-    const data = await workspaceApi("/api/github/repos");
-    ghRepos.replaceChildren();
-    data.repositories.forEach(r => {
-      const option = document.createElement("option");
-      option.value = r.full_name; option.textContent = r.full_name + (r.private ? " · private" : " · public");
-      ghRepos.append(option);
-    });
-    $("gh-clone").disabled = !data.repositories.length;
-    ghError.textContent = "Pobrano " + data.repositories.length + " repozytoriów.";
-  } catch (e) { workspaceError(e.message); }
-}
+/* projekty i pliki */
 async function loadProjects(selectName) {
-  try {
-    const data = await workspaceApi("/api/projects");
-    localProjects.replaceChildren();
-    data.projects.forEach(p => {
-      const o = document.createElement("option"); o.value = p.name;
-      o.textContent = p.name.replace("__", "/") + " · " + p.branch + (p.dirty ? " · zmiany" : "");
-      localProjects.append(o);
-    });
-    if (selectName && data.projects.some(p => p.name === selectName)) localProjects.value = selectName;
-    selectedProject = localProjects.value;
-    $("project-pull").disabled = $("project-push").disabled = !selectedProject;
-    $("new-file").disabled = !selectedProject;
-    if (selectedProject) await loadProjectDetails();
-    else { fileTree.textContent = "Brak sklonowanych projektów."; $("project-workflows").textContent = "—"; }
-  } catch (e) { workspaceError(e.message); }
-}
-async function loadProjectDetails() {
-  if (!selectedProject) return;
-  const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/git");
-  const wf = $("project-workflows"); wf.replaceChildren();
-  if (!data.workflows.length) wf.textContent = "Nie znaleziono .github/workflows/*.yml lub *.yaml.";
-  data.workflows.forEach(w => {
-    const b = document.createElement("button"); b.className = "workflow-entry";
-    b.textContent = w.name + " · " + w.path;
-    b.addEventListener("click", async () => {
-      repo.value = "https://github.com/" + selectedProject.replace("__", "/");
-      const f = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file?path=" + encodeURIComponent(w.path));
-      workflow.value = f.content; invalidate(); window.scrollTo({top: $("workflow").getBoundingClientRect().top + window.scrollY - 30, behavior:"smooth"});
-    });
-    wf.append(b);
+  const data = await api("/api/projects");
+  const keep = selectName || selectedProject;
+  localProjects.replaceChildren();
+  data.projects.forEach(p => {
+    const option = el("option", "", p.name.replace("__", "/") + " · " + p.branch + (p.dirty ? " · zmiany" : ""));
+    option.value = p.name;
+    localProjects.append(option);
+  });
+  if (!data.projects.length) {
+    const option = el("option", "", "Brak projektów — sklonuj w Settings");
+    option.value = ""; localProjects.append(option);
+  }
+  if (data.projects.some(p => p.name === keep)) localProjects.value = keep;
+  selectedProject = localProjects.value;
+  ["project-pull", "project-push", "new-file"].forEach(id => $(id).disabled = !selectedProject);
+  const list = $("project-workflows"); list.replaceChildren();
+  const project = data.projects.find(p => p.name === selectedProject);
+  if (!project) { fileTree.textContent = "Brak sklonowanych projektów."; return; }
+  if (!project.workflows.length) list.append(el("div", "muted", "Nie znaleziono workflow w .github/workflows."));
+  project.workflows.forEach(w => {
+    const button = el("button", "side-item" + (w.path === selectedWorkflow ? " active" : ""), "⚡ " + w.name);
+    button.title = w.path;
+    button.addEventListener("click", () => selectWorkflow(w, button).catch(fail));
+    list.append(button);
   });
   await loadTree("");
 }
-async function loadTree(path) {
-  const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/tree?path=" + encodeURIComponent(path));
-  fileTree.replaceChildren();
-  if (!data.entries.length) fileTree.textContent = "(pusty katalog)";
-  data.entries.forEach(entry => {
-    const b = document.createElement("button"); b.className = "tree-entry" + (entry.directory ? " folder" : "");
-    b.textContent = (entry.directory ? "▸ " : "· ") + entry.name;
-    b.addEventListener("click", async () => {
-      if (entry.directory) await loadTree(entry.path);
-      else await openProjectFile(entry.path);
-    });
-    fileTree.append(b);
-  });
-  if (path) {
-    const back = document.createElement("button"); back.className = "tree-entry"; back.textContent = "← ..";
-    back.addEventListener("click", () => loadTree(path.split("/").slice(0,-1).join("/")));
-    fileTree.prepend(back);
-  }
+function resetEditor() {
+  selectedFile = ""; editor.value = ""; editor.disabled = true;
+  $("save-file").disabled = true; $("editor-path").textContent = "Nie wybrano pliku";
 }
-async function openProjectFile(path) {
-  const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file?path=" + encodeURIComponent(path));
+localProjects.addEventListener("change", () => {
+  selectedProject = localProjects.value; selectedWorkflow = "";
+  resetEditor(); invalidate(); yamlBox.value = ""; repo.value = "";
+  $("editor-card").classList.add("hidden");
+  $("wf-title").textContent = "Wszystkie workflow";
+  $("wf-path").textContent = "Wybierz workflow z listy po lewej.";
+  markActive(null);
+  showWorkflowView();
+  loadProjects().catch(fail);
+});
+async function loadTree(path) {
+  const data = await api(projectUrl("/tree?path=" + encodeURIComponent(path)));
+  fileTree.replaceChildren();
+  const add = (label, action) => {
+    const button = el("button", "side-item", label);
+    button.addEventListener("click", () => action().catch(fail));
+    fileTree.append(button);
+  };
+  if (path) add("↩ ..", () => loadTree(path.split("/").slice(0, -1).join("/")));
+  data.entries.forEach(e => add((e.directory ? "📁 " : "📄 ") + e.name, () => e.directory ? loadTree(e.path) : openFile(e.path)));
+  if (!data.entries.length) fileTree.append(el("div", "muted", "(pusty katalog)"));
+}
+async function openFile(path) {
+  const data = await api(projectUrl("/file?path=" + encodeURIComponent(path)));
   selectedFile = path; $("editor-path").textContent = path; editor.value = data.content;
   editor.disabled = false; $("save-file").disabled = false;
 }
-$("gh-login-help").addEventListener("click", () => alert("1. Otwórz PowerShell w folderze projektu.\n2. Jeśli nie masz GitHub CLI: winget install --id GitHub.cli\n3. Zamknij i otwórz PowerShell ponownie.\n4. Uruchom: gh auth login --web\n5. Po zalogowaniu uruchom: gh auth setup-git\n6. Wróć do panelu i kliknij Pobierz repozytoria."));
-$("gh-status").addEventListener("click", checkGithub);
-$("gh-refresh").addEventListener("click", loadGithubRepos);
-$("gh-clone").addEventListener("click", async () => {
-  const fullName = ghRepos.value; if (!fullName) return;
-  $("gh-clone").disabled = true;
-  try { const data = await workspaceApi("/api/projects/clone", {full_name:fullName}); await loadProjects(data.name); }
-  catch(e) { workspaceError(e.message); }
-  finally { $("gh-clone").disabled = false; }
+on("save-file", async () => {
+  await api(projectUrl("/file"), {path: selectedFile, content: editor.value});
+  flash("Zapisano lokalnie: " + selectedFile);
+  await loadProjects();
 });
-localProjects.addEventListener("change", async () => {
-  selectedProject = localProjects.value; selectedFile = "";
-  $("project-pull").disabled = $("project-push").disabled = !selectedProject;
-  await loadProjectDetails();
-});
-$("save-file").addEventListener("click", async () => {
-  try {
-    await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file", {path:selectedFile, content:editor.value});
-    ghError.textContent = "Zapisano lokalnie: " + selectedFile;
-    await loadProjects(selectedProject);
-    await openProjectFile(selectedFile);
-  } catch(e) { workspaceError(e.message); }
-});
-$("new-file").addEventListener("click", async () => {
+on("new-file", async () => {
   const path = prompt("Ścieżka nowego pliku, np. Sources/NewFile.swift:");
   if (!path) return;
-  try {
-    await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/file/new", {path});
-    await loadTree(path.split("/").slice(0,-1).join("/"));
-    await openProjectFile(path);
-  } catch(e) { workspaceError(e.message); }
+  await api(projectUrl("/file/new"), {path});
+  await loadTree(path.split("/").slice(0, -1).join("/"));
+  await openFile(path);
 });
-$("project-pull").addEventListener("click", async () => {
-  try {
-    const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/pull", {});
-    workspaceError(data.output || "Pull zakończony."); await loadProjects(selectedProject);
-  } catch(e) { workspaceError(e.message); }
+on("project-pull", async () => {
+  const data = await api(projectUrl("/pull"), {});
+  flash(data.output); resetEditor(); await loadProjects();
 });
-$("project-push").addEventListener("click", async () => {
-  const message = prompt("Opis commita (np. Update app interface):");
+on("project-push", async () => {
+  const message = prompt("Opis commita:");
   if (!message) return;
-  try {
-    const data = await workspaceApi("/api/projects/" + encodeURIComponent(selectedProject) + "/push", {message});
-    workspaceError(data.output || "Push zakończony."); await loadProjects(selectedProject);
-  } catch(e) { workspaceError(e.message); }
+  const data = await api(projectUrl("/push"), {message});
+  flash(data.output); await loadProjects();
 });
-$("new-file").disabled = true;
-localProjects.addEventListener("change", () => { $("new-file").disabled = !selectedProject; });
-checkGithub(); loadProjects();
+
+/* ustawienia */
+function pill(id, text, ok) { $(id).textContent = text; $(id).className = "pill " + (ok ? "ok" : "bad"); }
+async function loadConnection() {
+  const data = await (await fetch("/api/connection")).json();
+  pill("connection-status", data.configured ? "Mac: skonfigurowany" : "Mac: brak konfiguracji", data.configured);
+  $("connection-meta").textContent = data.configured ? data.username + "@" + data.host + ":" + data.port : data.error;
+  $("test-connection").disabled = !data.configured;
+}
+on("test-connection", async () => {
+  const button = $("test-connection");
+  button.disabled = true; button.textContent = "Łączenie…";
+  try {
+    const data = await api("/api/test-connection", {});
+    pill("connection-status", "Mac: połączony", true);
+    $("connection-output").textContent = data.output;
+  } catch (error) {
+    pill("connection-status", "Mac: błąd", false);
+    throw error;
+  } finally { button.disabled = false; button.textContent = "Testuj połączenie SSH"; }
+});
+async function checkGithub() {
+  const data = await api("/api/github/status");
+  pill("gh-account", data.authenticated ? "@" + data.login : "GitHub: niezalogowany", data.authenticated);
+  if (!data.authenticated) $("gh-account").title = data.error;
+}
+on("gh-status", checkGithub);
+on("gh-refresh", async () => {
+  const data = await api("/api/github/repos");
+  const select = $("gh-repositories"); select.replaceChildren();
+  data.repositories.forEach(r => {
+    const option = el("option", "", r.full_name + (r.private ? " · private" : " · public"));
+    option.value = r.full_name; select.append(option);
+  });
+  $("gh-clone").disabled = !data.repositories.length;
+  flash("Pobrano repozytoria: " + data.repositories.length);
+});
+on("gh-clone", async () => {
+  const fullName = $("gh-repositories").value;
+  if (!fullName) return;
+  $("gh-clone").disabled = true;
+  try {
+    const data = await api("/api/projects/clone", {full_name: fullName});
+    await loadProjects(data.name);
+    localProjects.dispatchEvent(new Event("change"));
+    showTab("actions");
+  } finally { $("gh-clone").disabled = false; }
+});
+on("update-app", async () => {
+  if (!confirm("Pobrać najnowsze pliki aplikacji z GitHuba? Konfiguracja, buildy i repozytoria pozostaną bez zmian.")) return;
+  const result = await api("/api/update", {});
+  if (result.restart_required) alert("Zaktualizowano. Zatrzymaj Flask (Ctrl+C) i uruchom ponownie python app.py.");
+  else location.reload();
+});
+
+loadConnection().catch(fail);
+checkGithub().catch(fail);
+loadProjects().catch(fail);
+loadRuns().then(async () => {
+  const {runs} = await api("/api/runs");
+  const active = runs.find(isActive);
+  if (active) await showRun(active.id);
+}).catch(fail);
