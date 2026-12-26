@@ -324,7 +324,7 @@ def execute(repository, raw_workflow, jid):
                 remote_run(client, 'cd ' + shlex.quote(remote_repo) + ' && export THEOS="$HOME/theos" && make package FINALPACKAGE=1', timeout=3600)
                 continue
             if step["kind"] == "brew_install_ldid":
-                remote_run(client, "brew list ldid >/dev/null 2>&1 || brew install ldid", timeout=900)
+                remote_run(client, "command -v ldid >/dev/null 2>&1 || brew install ldid", timeout=900)
                 continue
             if step["kind"] == "ldid_sign":
                 remote_run(client, "cd " + shlex.quote(remote_repo) + " && ldid -S " + shlex.quote(step["target"]), timeout=120)
