@@ -154,13 +154,13 @@ def inspect_workflow(raw):
             if not isinstance(script, str):
                 unsupported.append(f"{jid}, krok {number}: wymagane run lub uses.")
                 continue
-            for line_no, line in enumerate(script.splitlines(), 1):
+            for line_no, line in enumerate(re.sub(r'\\\r?\n[ \t]*', ' ', script).splitlines(), 1):
                 command = line.strip()
                 if not command or command.startswith('#'):
                     continue
                 if command in ('set -e', 'set -eu', 'set -o pipefail', 'set -euo pipefail', 'then', 'fi'):
                     continue
-                if re.fullmatch(r'if\\s+!?\\s*command\\s+-v\\s+ldid(?:\\s+[^;]+)?;?\\s*then', command):
+                if re.fullmatch(r'if\s+!?\s*command\s+-v\s+ldid(?:\s+[^;]+)?;?\s*then', command):
                     continue
                 try:
                     args = shlex.split(command, comments=True, posix=True)
@@ -196,6 +196,10 @@ def inspect_workflow(raw):
                 if any(op in command for op in (';', '&&', '||', '|', '>', '<', '$(', chr(96))):
                     unsupported.append(f'{jid}, krok {number}, linia {line_no}: złożone operatory powłoki nie są obsługiwane.')
                     continue
+                if (len(args) > 4 and args[:2] == ['xcrun', '--sdk'] and args[2] in ('iphoneos', 'iphonesimulator', 'macosx')
+                        and args[3] in ('clang', 'clang++', 'swiftc')):
+                    plan.append({**item, 'kind': 'command', 'args': args})
+                    continue
                 if binary not in ALLOWED or len(args) < 2 or args[1] not in ALLOWED[binary]:
                     unsupported.append(f'{jid}, krok {number}, linia {line_no}: nieobsługiwana komenda: {command}')
                     continue
@@ -204,6 +208,8 @@ def inspect_workflow(raw):
 
 def remote_run(client, command, timeout=3600):
     log("$ " + command)
+    # Sesja SSH bez logowania nie widzi katalogów Homebrew (brew, ldid).
+    command = 'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; ' + command
     _, stdout, _ = client.exec_command(command, timeout=timeout, get_pty=False)
     channel = stdout.channel
     channel.set_combine_stderr(True)
@@ -242,7 +248,7 @@ def remote_artifacts(client, remote_repo, jid):
     remote_run(client, "mkdir -p " + shlex.quote(remote_out))
     command = (
         "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
-        "-type f \\( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.ipa' -o -iname '*.zip' -o -iname '*.deb' \\) -print; "
+        "-type f \\( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.ipa' -o -iname '*.zip' -o -iname '*.deb' -o -iname '*.dylib' \\) -print; "
         "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
         "-type d \\( -name '*.app' -o -name '*.xcarchive' \\) -print"
     )
