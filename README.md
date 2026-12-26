@@ -78,11 +78,11 @@ The GitHub workspace uses the official GitHub CLI authentication on Windows. The
 
 The editor limits text files to 1 MB and blocks path traversal and symlink edits. Pull is fast-forward-only and refuses to overwrite uncommitted changes. Review changes before pushing.
 
-## Current limitations
+## Workflow support
 
-This is not a full GitHub Actions implementation. It accepts macOS jobs, a limited set of Swift/Xcode commands, and these explicit Theos steps: cloning the official Theos repository to `$HOME/theos`, setting `THEOS` for `make package FINALPACKAGE=1`, and recognizing `actions/upload-artifact` while collecting generated `.deb` packages. Other shell commands, arbitrary shell operators, environment expressions, matrices, secrets, caches, and job dependencies are not implemented. Existing remote repository folders are reused without automatically pulling changes.
+Every `run` block is executed on the Mac as one bash script, with `env`, `working-directory`, `needs`, `GITHUB_ENV` and `GITHUB_PATH`. There is no command allowlist. `uses` actions are not executed (tools must already be installed on the Mac). Matrices, secrets, custom `if` conditions and most `${{ }}` expressions are not supported.
 
-Run builds only for repositories whose code you trust. Build tools can execute project-provided scripts and plugins on the Mac. Keep the Flask server on a trusted private network. The interface is intended for local use; anyone who can reach the panel may be able to edit projects or push changes.
+Because commands are unrestricted, devices other than the computer running the panel must log in (any username; the password is printed at startup and stored in `panel_password.txt`). The connection is plain HTTP, so use it only on a trusted network.
 
 ## In-app updater
 

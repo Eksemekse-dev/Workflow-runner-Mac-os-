@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ipaddress, io, json, os, re, shlex, shutil, subprocess, threading, time, uuid, urllib.request, zipfile
+import base64, hmac, ipaddress, io, json, os, re, secrets, shlex, shutil, subprocess, threading, time, uuid, urllib.request, zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 import paramiko, yaml
@@ -17,7 +17,6 @@ job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None,
        "steps": [], "workflow_name": None, "repository": None}
 history = []  # zakończone uruchomienia (w pamięci, do restartu aplikacji)
 current_step = None
-ALLOWED = {"swift": {"build", "test"}, "xcodebuild": {"build", "test", "archive", "-version", "-showsdks"}}
 KNOWN_ACTIONS = ("actions/checkout@", "actions/setup-python@", "actions/setup-node@", "maxim-lobanov/setup-xcode@", "actions/upload-artifact@")
 
 def log(message):
@@ -75,6 +74,18 @@ def local_network_only():
         abort(403)
     if not allowed_client or not allowed_host:
         abort(403)
+    # Panel wykonuje dowolne komendy na Macu, więc spoza tego komputera wymaga hasła.
+    if not client_ip.is_loopback:
+        auth = request.authorization
+        given = (auth.password or "") if auth else ""
+        if not hmac.compare_digest(given.encode(), panel_password().encode()):
+            return "Wymagane hasło panelu.", 401, {"WWW-Authenticate": 'Basic realm="LocalActions"'}
+
+def panel_password():
+    path = ROOT / "panel_password.txt"
+    if not path.is_file() or not path.read_text(encoding="utf-8").strip():
+        path.write_text(secrets.token_urlsafe(6), encoding="utf-8")
+    return path.read_text(encoding="utf-8").strip()
 
 def read_connection():
     if not CONFIG_FILE.is_file():
@@ -127,6 +138,39 @@ def check_branch(value):
         raise ValueError("Nieprawidłowa nazwa gałęzi.")
     return value
 
+EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
+CONTEXT = {"github.workspace": "GITHUB_WORKSPACE", "github.ref_name": "GITHUB_REF_NAME",
+           "github.sha": "GITHUB_SHA", "github.repository": "GITHUB_REPOSITORY",
+           "runner.temp": "RUNNER_TEMP", "runner.os": "RUNNER_OS"}
+
+def expression_variable(expression):
+    if expression.startswith("env.") and re.fullmatch(r"env\.[A-Za-z_]\w*", expression):
+        return expression[4:]
+    return CONTEXT.get(expression)
+
+def quote_value(value):
+    """Cytuje wartość dla powłoki, zamieniając obsługiwane ${{ }} na zmienne."""
+    parts = EXPRESSION.split(value)
+    return "".join(('"${%s}"' % expression_variable(x)) if i % 2 else shlex.quote(x)
+                   for i, x in enumerate(parts) if i % 2 or x) or "''"
+
+def ordered_jobs(jobs):
+    done, result = set(), []
+    def visit(jid, seen):
+        if jid in done:
+            return
+        if jid in seen or jid not in jobs:
+            raise ValueError(f"Błędne 'needs' przy jobie '{jid}'.")
+        definition = jobs[jid] if isinstance(jobs[jid], dict) else {}
+        needs = definition.get("needs") or []
+        for other in ([needs] if isinstance(needs, str) else needs):
+            visit(other, seen | {jid})
+        done.add(jid)
+        result.append((jid, definition))
+    for jid in jobs:
+        visit(jid, set())
+    return result
+
 def inspect_workflow(raw):
     if not raw or len(raw) > 250000:
         raise ValueError("Workflow jest pusty albo przekracza limit 250 KB.")
@@ -136,86 +180,131 @@ def inspect_workflow(raw):
         raise ValueError(f"Niepoprawny YAML: {exc}")
     if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict) or not data["jobs"]:
         raise ValueError("Workflow musi zawierać sekcję jobs.")
-    plan, unsupported = [], []
-    for jid, definition in data["jobs"].items():
-        if not isinstance(definition, dict):
-            unsupported.append(f"Job {jid}: nieprawidłowa definicja.")
-            continue
+    plan, unsupported, warnings, artifact_paths = [], [], [], []
+
+    def check_expressions(text, where):
+        for expression in EXPRESSION.findall(text):
+            if not expression_variable(expression):
+                unsupported.append(f"{where}: nieobsługiwane wyrażenie ${{{{ {expression} }}}}.")
+
+    def defaults(node):
+        return ((node.get("defaults") or {}).get("run") or {})
+
+    for jid, definition in ordered_jobs(data["jobs"]):
         runner = definition.get("runs-on")
         runners = runner if isinstance(runner, list) else [runner]
         if not any(isinstance(x, str) and x.lower().startswith("macos") for x in runners):
             raise ValueError(f"Job '{jid}' nie używa runnera macOS.")
-        for number, step in enumerate(definition.get("steps", []), 1):
+        if definition.get("strategy"):
+            unsupported.append(f"Job {jid}: matrix/strategy nie jest obsługiwane.")
+        if definition.get("if") is not None:
+            warnings.append(f"Job {jid}: warunek 'if' jest ignorowany.")
+        for number, step in enumerate(definition.get("steps") or [], 1):
+            where = f"{jid}, krok {number}"
             if not isinstance(step, dict):
-                unsupported.append(f"{jid}, krok {number}: nieprawidłowy krok.")
+                unsupported.append(f"{where}: nieprawidłowy krok.")
                 continue
             if "uses" in step:
                 action = str(step["uses"])
-                if action.startswith(KNOWN_ACTIONS):
-                    plan.append({"job": str(jid), "name": step.get("name", action), "kind": "action", "note": "Akcja rozpoznana, ale nie jest wykonywana jako GitHub Action."})
-                else:
-                    unsupported.append(f"{jid}, krok {number}: nieobsługiwana akcja {action}.")
+                if action.startswith("actions/upload-artifact@"):
+                    artifact_paths += str((step.get("with") or {}).get("path", "")).split()
+                elif not action.startswith("actions/checkout@"):
+                    warnings.append(f"{where}: akcja {action} zostanie pominięta. Potrzebne narzędzia muszą być już na Macu.")
+                plan.append({"job": str(jid), "name": str(step.get("name", action)), "kind": "action",
+                             "note": "Akcje GitHuba nie są wykonywane."})
                 continue
             script = step.get("run")
             if not isinstance(script, str):
-                unsupported.append(f"{jid}, krok {number}: wymagane run lub uses.")
+                unsupported.append(f"{where}: wymagane run lub uses.")
                 continue
-            for line_no, line in enumerate(re.sub(r'\\\r?\n[ \t]*', ' ', script).splitlines(), 1):
-                command = line.strip()
-                if not command or command.startswith('#'):
-                    continue
-                if command in ('set -e', 'set -eu', 'set -o pipefail', 'set -euo pipefail', 'then', 'fi'):
-                    continue
-                if re.fullmatch(r'if\s+!?\s*command\s+-v\s+ldid(?:\s+[^;]+)?;?\s*then', command):
-                    continue
-                try:
-                    args = shlex.split(command, comments=True, posix=True)
-                except ValueError as exc:
-                    unsupported.append(f'{jid}, krok {number}, linia {line_no}: błędna składnia powłoki ({exc}).')
-                    continue
-                if not args:
-                    continue
-                binary = Path(args[0]).name
-                item = {'job': str(jid), 'name': step.get('name', f'Krok {number}'), 'display': command}
-                if len(args) == 5 and args[:3] == ['git', 'clone', '--recursive'] and args[3] == 'https://github.com/theos/theos.git' and args[4] == '$HOME/theos':
-                    plan.append({**item, 'kind': 'theos_clone'})
-                    continue
-                if command.startswith('echo ') and 'THEOS=$HOME/theos' in command and '$GITHUB_ENV' in command:
-                    plan.append({**item, 'kind': 'theos_env'})
-                    continue
-                if args in (['export', 'THEOS=$HOME/theos'], ['export', 'THEOS=${HOME}/theos']):
-                    plan.append({**item, 'kind': 'theos_env'})
-                    continue
-                if args == ['make', 'package', 'FINALPACKAGE=1']:
-                    plan.append({**item, 'kind': 'theos_make'})
-                    continue
-                if args == ['brew', 'install', 'ldid']:
-                    plan.append({**item, 'kind': 'brew_install_ldid'})
-                    continue
-                if len(args) >= 2 and args[0] == 'ldid' and args[1] == '-S' and len(args) <= 3:
-                    target = args[-1] if len(args) == 3 else ''
-                    if target and not target.startswith('-') and re.fullmatch(r'[A-Za-z0-9_./-]+', target):
-                        plan.append({**item, 'kind': 'ldid_sign', 'target': target})
-                    else:
-                        unsupported.append(f'{jid}, krok {number}, linia {line_no}: ldid -S wymaga ścieżki pliku.')
-                    continue
-                if any(op in command for op in (';', '&&', '||', '|', '>', '<', '$(', chr(96))):
-                    unsupported.append(f'{jid}, krok {number}, linia {line_no}: złożone operatory powłoki nie są obsługiwane.')
-                    continue
-                if (len(args) > 4 and args[:2] == ['xcrun', '--sdk'] and args[2] in ('iphoneos', 'iphonesimulator', 'macosx')
-                        and args[3] in ('clang', 'clang++', 'swiftc')):
-                    plan.append({**item, 'kind': 'command', 'args': args})
-                    continue
-                if binary not in ALLOWED or len(args) < 2 or args[1] not in ALLOWED[binary]:
-                    unsupported.append(f'{jid}, krok {number}, linia {line_no}: nieobsługiwana komenda: {command}')
-                    continue
-                plan.append({**item, 'kind': 'command', 'args': args})
-    return {"name": str(data.get("name", "GitHub Actions workflow")), "plan": plan, "unsupported": unsupported}
+            condition = str(step.get("if", "")).replace("${{", "").replace("}}", "").strip()
+            if condition not in ("", "success()", "always()"):
+                unsupported.append(f"{where}: warunek 'if: {condition}' nie jest obsługiwany.")
+            shell = str(step.get("shell") or defaults(definition).get("shell") or defaults(data).get("shell") or "bash")
+            if shell not in ("bash", "sh", "zsh"):
+                unsupported.append(f"{where}: powłoka '{shell}' nie jest obsługiwana.")
+                shell = "bash"
+            cwd = str(step.get("working-directory") or defaults(definition).get("working-directory")
+                      or defaults(data).get("working-directory") or "")
+            env = {}
+            for node in (data, definition, step):
+                for key, value in (node.get("env") or {}).items():
+                    if not re.fullmatch(r"[A-Za-z_]\w*", str(key)):
+                        unsupported.append(f"{where}: błędna nazwa zmiennej {key}.")
+                        continue
+                    value = str(value).lower() if isinstance(value, bool) else str("" if value is None else value)
+                    check_expressions(value, where)
+                    env[str(key)] = value
+            check_expressions(script + " " + cwd, where)
+            first = next((x.strip() for x in script.splitlines() if x.strip()), "run")
+            plan.append({"job": str(jid), "name": str(step.get("name") or first), "kind": "script",
+                         "script": script, "shell": shell, "cwd": cwd, "env": env})
+    return {"name": str(data.get("name", "GitHub Actions workflow")), "plan": plan,
+            "unsupported": unsupported, "warnings": warnings, "artifact_paths": artifact_paths}
 
-def remote_run(client, command, timeout=3600):
-    log("$ " + command)
+# Przygotowanie środowiska podobnego do GitHub Actions (zgodne z bash 3.2 z macOS).
+STEP_PRELUDE = r"""
+touch "$GITHUB_ENV" "$GITHUB_PATH" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+while IFS= read -r _l || [ -n "$_l" ]; do
+  case "$_l" in
+    *'<<'*) _k="${_l%%<<*}"; _d="${_l#*<<}"
+      case "$_k" in *=*) export "${_l%%=*}=${_l#*=}"; continue;; esac
+      _v=""; _n=""
+      while IFS= read -r _x && [ "$_x" != "$_d" ]; do _v="$_v$_n$_x"; _n=$'\n'; done
+      export "$_k=$_v";;
+    *=*) export "${_l%%=*}=${_l#*=}";;
+  esac
+done < "$GITHUB_ENV"
+while IFS= read -r _p || [ -n "$_p" ]; do [ -n "$_p" ] && export PATH="$_p:$PATH"; done < "$GITHUB_PATH"
+export GITHUB_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null)"
+export GITHUB_REF_NAME="$(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+"""
+# Bez Homebrew "brew install x" przechodzi, jeśli program x już jest.
+BREW_SHIM = r"""
+if ! command -v brew >/dev/null 2>&1; then
+  brew() {
+    [ "$1" = "update" ] && return 0
+    if [ "$1" = "list" ] || [ "$1" = "install" ]; then
+      shift; _missing=0
+      for _f in "$@"; do
+        case "$_f" in -*) continue;; esac
+        command -v "$_f" >/dev/null 2>&1 || { echo "Brak Homebrew, zainstaluj ręcznie na Macu: $_f" >&2; _missing=1; }
+      done
+      return $_missing
+    fi
+    echo "Brak Homebrew na Macu (brew $*)" >&2; return 1
+  }
+fi
+"""
+
+def build_step_script(step, repo_dir, state_dir, repository):
+    job_dir = state_dir + "/" + re.sub(r"[^A-Za-z0-9_-]", "_", step["job"])
+    lines = ["set -e",
+             "export CI=true GITHUB_ACTIONS=true RUNNER_OS=macOS",
+             "export GITHUB_WORKSPACE=" + shlex.quote(repo_dir),
+             "export GITHUB_REPOSITORY=" + shlex.quote(repository),
+             "export RUNNER_TEMP=" + shlex.quote(state_dir + "/tmp"),
+             "export GITHUB_ENV=" + shlex.quote(job_dir + ".env"),
+             "export GITHUB_PATH=" + shlex.quote(job_dir + ".path"),
+             "export GITHUB_OUTPUT=" + shlex.quote(job_dir + ".output"),
+             "export GITHUB_STEP_SUMMARY=" + shlex.quote(job_dir + ".summary"),
+             STEP_PRELUDE, BREW_SHIM]
+    lines += [f"export {key}={quote_value(value)}" for key, value in step["env"].items()]
+    lines.append('cd "$GITHUB_WORKSPACE"')
+    if step["cwd"]:
+        lines.append("cd " + quote_value(step["cwd"]))
+    if step["shell"] == "bash":
+        lines.append("set -o pipefail")
+    body = EXPRESSION.sub(lambda m: "${%s}" % expression_variable(m[1]), step["script"])
+    # Świeży runner GitHuba nie ma Theos; na stałym Macu nie klonujemy go drugi raz.
+    body = re.sub(r"(?m)^(\s*)(git clone [^\n]*github\.com/theos/theos(?:\.git)? +\"?\$\{?HOME\}?/theos\"?\s*)$",
+                  r'\1[ -d "$HOME/theos/.git" ] || \2', body)
+    return "\n".join(lines + [body, ""])
+
+def remote_run(client, command, timeout=3600, label=None):
+    log("$ " + (label or command))
     # Sesja SSH bez logowania nie widzi katalogów Homebrew (brew, ldid).
-    command = 'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; ' + command
+    command = 'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$HOME/.cargo/bin"; ' + command
     _, stdout, _ = client.exec_command(command, timeout=timeout, get_pty=False)
     channel = stdout.channel
     channel.set_combine_stderr(True)
@@ -247,7 +336,7 @@ def remote_run(client, command, timeout=3600):
         raise RuntimeError(f"Zdalna komenda zakończyła się kodem {code}.")
     return
 
-def remote_artifacts(client, remote_repo, jid):
+def remote_artifacts(client, remote_repo, jid, extra_paths=()):
     _, home_stream, _ = client.exec_command("printf %s \"$HOME\"")
     home = home_stream.read().decode("utf-8", errors="replace").strip()
     remote_out = home.rstrip("/") + f"/LocalActions-artifacts/{jid}"
@@ -258,8 +347,15 @@ def remote_artifacts(client, remote_repo, jid):
         "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
         "-type d \\( -name '*.app' -o -name '*.xcarchive' \\) -print"
     )
+    for pattern in extra_paths:  # ścieżki z actions/upload-artifact
+        pattern = pattern.removeprefix("./").rstrip("/")
+        if not pattern or pattern.startswith(("/", "!", "~")) or ".." in pattern or "${{" in pattern:
+            continue
+        full = remote_repo + "/" + pattern
+        command += ("; find " + shlex.quote(remote_repo) + " -type f \\( -path " + shlex.quote(full)
+                    + " -o -path " + shlex.quote(full + "/*") + " \\) -print")
     _, stdout, _ = client.exec_command(command, timeout=120)
-    found = stdout.read().decode("utf-8", errors="replace").splitlines()
+    found = list(dict.fromkeys(stdout.read().decode("utf-8", errors="replace").splitlines()))
     scp_client = SCPClient(client.get_transport())
     results = []
     try:
@@ -291,12 +387,10 @@ def execute(repository, raw_workflow, jid, branch=""):
         parsed = inspect_workflow(raw_workflow)
         if parsed["unsupported"]:
             raise ValueError("Workflow ma nieobsługiwane kroki: " + " | ".join(parsed["unsupported"]))
-        if not any(x["kind"] in ("command", "theos_clone", "theos_make", "brew_install_ldid", "ldid_sign") for x in parsed["plan"]):
-            raise ValueError("Nie znaleziono obsługiwanej komendy Swift/Xcode/Theos.")
         with lock:
             job["workflow_name"] = parsed["name"]
             job["steps"] = ([new_step(parsed["plan"][0]["job"], "Przygotowanie (SSH i repozytorium)")]
-                            + [new_step(x["job"], str(x["name"]), x.get("display", "")) for x in parsed["plan"]]
+                            + [new_step(x["job"], x["name"]) for x in parsed["plan"]]
                             + [new_step(parsed["plan"][-1]["job"], "Pobieranie artefaktów")])
         begin_step(0)
         client, cfg = connect_mac()
@@ -324,34 +418,24 @@ def execute(repository, raw_workflow, jid, branch=""):
             remote_run(client, git + "clean -fdx -e .build")
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
+        state_dir = home.rstrip("/") + "/LocalActions-run/" + jid
+        remote_run(client, "mkdir -p " + shlex.quote(state_dir + "/tmp"), label="przygotowanie katalogu roboczego")
         for index, step in enumerate(parsed["plan"], 1):
+            with lock:
+                if job["status"] == "stopping":
+                    raise InterruptedError("Build zatrzymany przez użytkownika.")
             begin_step(index)
-            if step["kind"] == "theos_clone":
-                remote_run(client, 'if [ ! -d "$HOME/theos/.git" ]; then git clone --recursive https://github.com/theos/theos.git "$HOME/theos"; else echo "Theos already exists"; fi', timeout=900)
-                continue
-            if step["kind"] == "theos_env":
-                log("[ENV] THEOS ustawiono dla kroku make na $HOME/theos.")
-                continue
-            if step["kind"] == "theos_make":
-                remote_run(client, 'cd ' + shlex.quote(remote_repo) + ' && export THEOS="$HOME/theos" && make package FINALPACKAGE=1', timeout=3600)
-                continue
-            if step["kind"] == "brew_install_ldid":
-                remote_run(client, "command -v ldid >/dev/null 2>&1 || brew install ldid", timeout=900)
-                continue
-            if step["kind"] == "ldid_sign":
-                remote_run(client, "cd " + shlex.quote(remote_repo) + " && ldid -S " + shlex.quote(step["target"]), timeout=120)
-                continue
             if step["kind"] == "action":
                 log(f"[POMINIĘTO] {step['name']}: {step['note']}")
                 end_step("skipped")
                 continue
-            with lock:
-                if job["status"] == "stopping":
-                    raise InterruptedError("Build zatrzymany przez użytkownika.")
-            command = "cd " + shlex.quote(remote_repo) + " && " + " ".join(shlex.quote(x) for x in step["args"])
-            remote_run(client, command, timeout=3600)
+            script = build_step_script(step, remote_repo, state_dir, f"{owner}/{name}")
+            encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+            file = shlex.quote(f"{state_dir}/step{index}.sh")
+            command = f"echo {encoded} | base64 --decode > {file} && {step['shell']} {file} </dev/null"
+            remote_run(client, command, label=step["script"].strip())
         begin_step(len(job["steps"]) - 1)
-        artifacts = remote_artifacts(client, remote_repo, jid)
+        artifacts = remote_artifacts(client, remote_repo, jid, parsed["artifact_paths"])
         with lock:
             job["artifacts"] = artifacts
             if job["status"] != "stopping":
@@ -395,7 +479,7 @@ def update_app():
         if len(payload) > 50 * 1024 * 1024:
             raise ValueError("Archiwum aktualizacji przekracza 50 MB.")
         updated, skipped = [], []
-        protected = {"mac_connection.txt", ".git", ".venv", "builds", "repositories", "__pycache__"}
+        protected = {"mac_connection.txt", "panel_password.txt", ".git", ".venv", "builds", "repositories", "__pycache__"}
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             members = archive.infolist()
             if not members:
@@ -475,8 +559,8 @@ def start():
         parsed = inspect_workflow(body.get("workflow", ""))
         if parsed["unsupported"]:
             return jsonify({"ok": False, "error": "Workflow zawiera nieobsługiwane kroki.", "unsupported": parsed["unsupported"]}), 400
-        if not any(x["kind"] in ("command", "theos_clone", "theos_make") for x in parsed["plan"]):
-            raise ValueError("Brak obsługiwanych komend Swift/Xcode/Theos.")
+        if not any(x["kind"] == "script" for x in parsed["plan"]):
+            raise ValueError("Workflow nie ma żadnego kroku 'run'.")
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
     jid = uuid.uuid4().hex[:12]
@@ -808,4 +892,5 @@ def push_project(name):
 
 if __name__ == "__main__":
     print("LocalActions: http://127.0.0.1:5000 (LAN: http://<IP-WINDOWS>:5000)")
+    print("Hasło dla innych urządzeń (login dowolny): " + panel_password())
     app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)

@@ -72,6 +72,7 @@ async function analyze() {
       box.append(el("p", "ok", "✓ Gotowy do uruchomienia: " + data.plan.length + " kroków."));
       startButton.disabled = false;
     }
+    (data.warnings || []).forEach(w => box.append(el("p", "muted", "⚠ " + w)));
   } catch (error) {
     if (current === analysisNo) box.append(el("p", "bad", error.message));
   }
