@@ -106,7 +106,10 @@ on("custom-workflow", () => {
 on("start", async () => {
   startButton.disabled = true;
   try {
-    const data = await api("/api/start", {repository: repo.value.trim(), workflow: yamlBox.value});
+    const url = repo.value.trim();
+    // gałąź dotyczy tylko projektu wybranego u góry, nie ręcznie wpisanego adresu
+    const own = url === "https://github.com/" + selectedProject.replace("__", "/");
+    const data = await api("/api/start", {repository: url, workflow: yamlBox.value, branch: own ? $("branches").value : ""});
     await showRun(data.job_id);
   } finally { startButton.disabled = false; }
 });
@@ -126,7 +129,7 @@ async function loadRuns() {
   if (!runs.length) root.append(el("div", "empty", "Brak uruchomień. Wybierz workflow i kliknij „Run workflow”."));
   runs.forEach(run => {
     const row = el("button", "row"), info = el("span", "grow");
-    info.append(el("b", "", run.workflow_name), el("span", "muted", run.repository + " · " + new Date(run.started_at * 1000).toLocaleString("pl-PL")));
+    info.append(el("b", "", run.workflow_name), el("span", "muted", run.repository + (run.branch ? " @ " + run.branch : "") + " · " + new Date(run.started_at * 1000).toLocaleString("pl-PL")));
     row.append(el("span", "icon " + run.status), info, el("span", "muted", duration(run.started_at, run.finished_at)));
     row.addEventListener("click", () => showRun(run.id).catch(fail));
     root.append(row);
@@ -160,7 +163,7 @@ function combined(statuses) {
 function renderRun(run) {
   $("run-icon").className = "icon " + run.status;
   $("run-title").textContent = run.workflow_name;
-  $("job-id").textContent = run.repository + " · #" + run.id + " · " + run.status + " · " + duration(run.started_at, run.finished_at);
+  $("job-id").textContent = run.repository + (run.branch ? " @ " + run.branch : "") + " · #" + run.id + " · " + run.status + " · " + duration(run.started_at, run.finished_at);
   stopButton.classList.toggle("hidden", !isActive(run));
   stopButton.disabled = run.status !== "running";
   const graph = $("graph"); graph.replaceChildren();
@@ -224,7 +227,7 @@ async function loadProjects(selectName) {
   const keep = selectName || selectedProject;
   localProjects.replaceChildren();
   data.projects.forEach(p => {
-    const option = el("option", "", p.name.replace("__", "/") + " · " + p.branch + (p.dirty ? " · zmiany" : ""));
+    const option = el("option", "", p.name.replace("__", "/") + (p.dirty ? " · zmiany" : ""));
     option.value = p.name;
     localProjects.append(option);
   });
@@ -246,19 +249,52 @@ async function loadProjects(selectName) {
     list.append(button);
   });
   await loadTree("");
+  await loadBranches();
 }
+async function loadBranches() {
+  const project = selectedProject, select = $("branches");
+  select.disabled = true;
+  const data = await api(projectUrl("/branches"));
+  if (project !== selectedProject) return;
+  select.replaceChildren();
+  data.branches.forEach(name => {
+    const option = el("option", "", "⎇ " + name);
+    option.value = name; select.append(option);
+  });
+  select.value = data.current;
+  select.disabled = false;
+  if (data.warning) flash(data.warning, true);
+}
+$("branches").addEventListener("change", async () => {
+  const select = $("branches"), branch = select.value;
+  select.disabled = true;
+  try {
+    await api(projectUrl("/checkout"), {branch});
+    resetProjectView();
+    await loadProjects();
+    flash("Przełączono na gałąź " + branch);
+  } catch (error) {
+    fail(error);
+    await loadBranches().catch(fail);
+  }
+});
 function resetEditor() {
   selectedFile = ""; editor.value = ""; editor.disabled = true;
   $("save-file").disabled = true; $("editor-path").textContent = "Nie wybrano pliku";
 }
-localProjects.addEventListener("change", () => {
-  selectedProject = localProjects.value; selectedWorkflow = "";
+function resetProjectView() {
+  selectedWorkflow = "";
   resetEditor(); invalidate(); yamlBox.value = ""; repo.value = "";
   $("editor-card").classList.add("hidden");
   $("wf-title").textContent = "Wszystkie workflow";
   $("wf-path").textContent = "Wybierz workflow z listy po lewej.";
   markActive(null);
   showWorkflowView();
+}
+localProjects.addEventListener("change", () => {
+  selectedProject = localProjects.value;
+  $("branches").replaceChildren(); $("branches").disabled = true;
+  resetProjectView();
   loadProjects().catch(fail);
 });
 async function loadTree(path) {

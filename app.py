@@ -121,6 +121,12 @@ def github_repo(value):
     name = name.removesuffix(".git")
     return owner, name, f"https://github.com/{owner}/{name}.git"
 
+def check_branch(value):
+    value = str(value or "").strip()
+    if value and (not re.fullmatch(r"(?!-)[^\s~^:?*\[\\]{1,200}", value) or ".." in value):
+        raise ValueError("Nieprawidłowa nazwa gałęzi.")
+    return value
+
 def inspect_workflow(raw):
     if not raw or len(raw) > 250000:
         raise ValueError("Workflow jest pusty albo przekracza limit 250 KB.")
@@ -278,7 +284,7 @@ def remote_artifacts(client, remote_repo, jid):
         scp_client.close()
     return results
 
-def execute(repository, raw_workflow, jid):
+def execute(repository, raw_workflow, jid, branch=""):
     client = None
     try:
         owner, name, clone_url = github_repo(repository)
@@ -310,6 +316,12 @@ def execute(repository, raw_workflow, jid):
             remote_run(client, "git clone --depth 1 " + shlex.quote(clone_url) + " " + shlex.quote(remote_repo), timeout=600)
         else:
             log("Repozytorium istnieje na Macu — używam istniejącej kopii.")
+        if branch:
+            # Kopia na Macu należy do aplikacji: ustawiamy ją dokładnie na stan gałęzi z GitHuba.
+            git = "git -C " + shlex.quote(remote_repo) + " "
+            remote_run(client, git + "fetch --depth 1 origin " + shlex.quote("refs/heads/" + branch), timeout=600)
+            remote_run(client, git + "checkout -f -B " + shlex.quote(branch) + " FETCH_HEAD")
+            remote_run(client, git + "clean -fdx -e .build")
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
         for index, step in enumerate(parsed["plan"], 1):
@@ -459,6 +471,7 @@ def start():
     try:
         read_connection()
         github_repo(body.get("repository", ""))
+        branch = check_branch(body.get("branch"))
         parsed = inspect_workflow(body.get("workflow", ""))
         if parsed["unsupported"]:
             return jsonify({"ok": False, "error": "Workflow zawiera nieobsługiwane kroki.", "unsupported": parsed["unsupported"]}), 400
@@ -470,9 +483,9 @@ def start():
     with lock:
         job.update({"id": jid, "status": "running", "logs": [], "artifacts": [], "error": None,
                     "ssh": None, "channel": None, "started_at": time.time(), "finished_at": None,
-                    "steps": [], "workflow_name": parsed["name"],
+                    "steps": [], "workflow_name": parsed["name"], "branch": branch,
                     "repository": "/".join(github_repo(body["repository"])[:2])})
-    threading.Thread(target=execute, args=(body["repository"], body["workflow"], jid), daemon=True).start()
+    threading.Thread(target=execute, args=(body["repository"], body["workflow"], jid, branch), daemon=True).start()
     return jsonify({"ok": True, "job_id": jid})
 
 @app.get("/api/status")
@@ -486,7 +499,7 @@ def runs():
         items = list(history)
         if job["status"] in ("running", "stopping"):
             items.insert(0, snapshot())
-        keys = ("id", "status", "workflow_name", "repository", "started_at", "finished_at")
+        keys = ("id", "status", "workflow_name", "repository", "branch", "started_at", "finished_at")
         return jsonify({"ok": True, "runs": [{k: r.get(k) for k in keys} for r in items]})
 
 @app.get("/api/runs/<jid>")
@@ -724,6 +737,41 @@ def project_git_status(name):
         status = run_local(["git", "status", "--short"], cwd=root)
         return jsonify({"ok": True, "branch": branch, "status": status,
                         "workflows": project_workflows(root)})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.get("/api/projects/<name>/branches")
+def project_branches(name):
+    try:
+        root = local_repo_path(name)
+        warning = None
+        try:
+            run_local(["git", "fetch", "--prune", "origin"], cwd=root, timeout=30)
+        except ValueError:
+            warning = "Nie udało się odświeżyć listy gałęzi z GitHuba."
+        refs = run_local(["git", "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"], cwd=root)
+        names = set()
+        for ref in refs.splitlines():
+            short = ref.removeprefix("refs/heads/").removeprefix("refs/remotes/origin/")
+            if short != "HEAD":
+                names.add(short)
+        current = run_local(["git", "branch", "--show-current"], cwd=root)
+        return jsonify({"ok": True, "branches": sorted(names), "current": current, "warning": warning})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/projects/<name>/checkout")
+def checkout_branch(name):
+    body = request.get_json(silent=True) or {}
+    try:
+        root = local_repo_path(name)
+        branch = check_branch(body.get("branch"))
+        if not branch:
+            raise ValueError("Wybierz gałąź.")
+        if run_local(["git", "status", "--porcelain"], cwd=root):
+            raise ValueError("Masz niewypchnięte zmiany w plikach. Zrób Push przed zmianą gałęzi.")
+        run_local(["git", "switch", branch], cwd=root, timeout=60)
+        return jsonify({"ok": True})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
