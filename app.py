@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ipaddress, io, json, os, re, shlex, shutil, subprocess, threading, time, uuid, urllib.request, zipfile
+import ipaddress, io, json, os, re, shlex, shutil, subprocess, sys, threading, time, uuid, urllib.request, zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 import paramiko, yaml
@@ -143,6 +143,43 @@ def inspect_workflow(raw):
                     continue
                 binary = Path(args[0]).name
                 item = {'job': str(jid), 'name': step.get('name', f'Krok {number}'), 'display': command}
+
+                # Support the common shebang/chmod fallback used by IPA workflows.
+                script_check = re.fullmatch(
+                    r"""if\s+head\s+-c\s+2\s+(?P<path>(?:\./)?[A-Za-z0-9_./-]+\.sh)\s*\|\s*grep\s+-q\s+['"]#!['"]\s*;\s*then\s+chmod\s+\+x\s+(?P=path)\s*;\s*(?P=path)\s*;?\s*else\s+bash\s+(?P=path)\s*;?\s*fi""",
+                    command,
+                )
+                if script_check:
+                    script_path = script_check.group("path")
+                    normalized = PurePosixPath(script_path.removeprefix("./"))
+                    if normalized.is_absolute() or ".." in normalized.parts:
+                        unsupported.append(f'{jid}, krok {number}, linia {line_no}: niebezpieczna ścieżka skryptu.')
+                    else:
+                        plan.append({**item, 'kind': 'script', 'path': normalized.as_posix()})
+                    continue
+
+                # A workflow may invoke a shell script directly or through sh/bash.
+                script_candidate = None
+                if len(args) == 1 and args[0].endswith(".sh"):
+                    script_candidate = args[0]
+                elif len(args) == 2 and args[0] in ("sh", "bash") and args[1].endswith(".sh"):
+                    script_candidate = args[1]
+                if script_candidate:
+                    normalized = PurePosixPath(script_candidate.removeprefix("./"))
+                    if normalized.is_absolute() or ".." in normalized.parts or not re.fullmatch(r"[A-Za-z0-9_./-]+\.sh", normalized.as_posix()):
+                        unsupported.append(f'{jid}, krok {number}, linia {line_no}: niebezpieczna ścieżka skryptu.')
+                    else:
+                        plan.append({**item, 'kind': 'script', 'path': normalized.as_posix()})
+                    continue
+
+                # Allow explicit executable-bit fixes for a single .sh file.
+                if len(args) == 3 and args[0] == "chmod" and args[1] in ("+x", "u+x") and args[2].endswith(".sh"):
+                    normalized = PurePosixPath(args[2].removeprefix("./"))
+                    if normalized.is_absolute() or ".." in normalized.parts or not re.fullmatch(r"[A-Za-z0-9_./-]+\.sh", normalized.as_posix()):
+                        unsupported.append(f'{jid}, krok {number}, linia {line_no}: niebezpieczna ścieżka chmod.')
+                    else:
+                        plan.append({**item, 'kind': 'chmod_script', 'path': normalized.as_posix()})
+                    continue
                 if len(args) == 5 and args[:3] == ['git', 'clone', '--recursive'] and args[3] == 'https://github.com/theos/theos.git' and args[4] == '$HOME/theos':
                     plan.append({**item, 'kind': 'theos_clone'})
                     continue
@@ -251,7 +288,7 @@ def execute(repository, raw_workflow, jid):
         parsed = inspect_workflow(raw_workflow)
         if parsed["unsupported"]:
             raise ValueError("Workflow ma nieobsługiwane kroki: " + " | ".join(parsed["unsupported"]))
-        if not any(x["kind"] in ("command", "theos_clone", "theos_make", "brew_install_ldid", "ldid_sign") for x in parsed["plan"]):
+        if not any(x["kind"] in ("command", "script", "chmod_script", "theos_clone", "theos_make", "brew_install_ldid", "ldid_sign") for x in parsed["plan"]):
             raise ValueError("Nie znaleziono obsługiwanej komendy Swift/Xcode/Theos.")
         client, cfg = connect_mac()
         with lock:
@@ -274,6 +311,22 @@ def execute(repository, raw_workflow, jid):
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
         for step in parsed["plan"]:
+            if step["kind"] in ("script", "chmod_script"):
+                script_path = step["path"]
+                remote_script = remote_repo + "/" + script_path
+                if step["kind"] == "chmod_script":
+                    remote_run(client, "chmod u+x " + shlex.quote(remote_script), timeout=60)
+                else:
+                    script_dir = str(PurePosixPath(script_path).parent)
+                    remote_dir = remote_repo if script_dir == "." else remote_repo + "/" + script_dir
+                    # Fix executable bits only for shell helpers beside/in the invoked script.
+                    chmod_helpers = "find " + shlex.quote(remote_dir) + " -type f -name '*.sh' -exec chmod u+x {} +"
+                    remote_run(
+                        client,
+                        "cd " + shlex.quote(remote_repo) + " && " + chmod_helpers + " && " + shlex.quote("./" + script_path),
+                        timeout=3600,
+                    )
+                continue
             if step["kind"] == "theos_clone":
                 remote_run(client, 'if [ ! -d "$HOME/theos/.git" ]; then git clone --recursive https://github.com/theos/theos.git "$HOME/theos"; else echo "Theos already exists"; fi', timeout=900)
                 continue
@@ -320,6 +373,12 @@ def execute(repository, raw_workflow, jid):
             job["channel"] = None
             job["finished_at"] = time.time()
 
+def restart_after_update():
+    # Replace the running Flask process in the same terminal/console.
+    time.sleep(1.25)
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
 @app.post("/api/update")
 def update_app():
     """Update app files, preserving local credentials and generated data."""
@@ -358,7 +417,10 @@ def update_app():
                 updated.append(relative)
         if not updated:
             raise ValueError("Nie znaleziono plików do aktualizacji.")
-        return jsonify({"ok": True, "updated": updated, "skipped": skipped, "restart_required": "app.py" in updated})
+        restart_required = "app.py" in updated
+        if restart_required:
+            threading.Thread(target=restart_after_update, daemon=True).start()
+        return jsonify({"ok": True, "updated": updated, "skipped": skipped, "restart_required": restart_required})
     except Exception as exc:
         return jsonify({"ok": False, "error": "Aktualizacja nie powiodła się: " + str(exc)}), 400
 
@@ -410,7 +472,7 @@ def start():
         parsed = inspect_workflow(body.get("workflow", ""))
         if parsed["unsupported"]:
             return jsonify({"ok": False, "error": "Workflow zawiera nieobsługiwane kroki.", "unsupported": parsed["unsupported"]}), 400
-        if not any(x["kind"] in ("command", "theos_clone", "theos_make") for x in parsed["plan"]):
+        if not any(x["kind"] in ("command", "script", "theos_clone", "theos_make") for x in parsed["plan"]):
             raise ValueError("Brak obsługiwanych komend Swift/Xcode/Theos.")
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
