@@ -128,14 +128,39 @@
     </form>
     <div id="screen-box">
       <div id="screen"></div>
-      <form id="desktop-keys" class="term-form hidden">
+    </div>
+    <div id="desktop-controls" class="card hidden">
+      <form id="desktop-keys" class="term-form">
         <input id="desktop-text" placeholder="Tekst do wpisania na Macu" autocapitalize="off" autocorrect="off" autocomplete="off">
-        <button class="btn">Wpisz</button>
-        <button type="button" class="btn" data-key="65293">⏎</button>
-        <button type="button" class="btn" data-key="65288">⌫</button>
-        <button type="button" class="btn" data-key="65307">Esc</button>
-        <button type="button" class="btn" data-key="65289">Tab</button>
+        <button class="btn">Wyślij tekst</button>
       </form>
+      <div class="keys">
+        <input id="live-keyboard" placeholder="⌨ Pisz na żywo (dotknij)" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="keys">
+        <button class="btn" data-mod="65515">⌘</button>
+        <button class="btn" data-mod="65513">⌥</button>
+        <button class="btn" data-mod="65507">Ctrl</button>
+        <button class="btn" data-mod="65505">⇧</button>
+        <button class="btn" data-key="65307">Esc</button>
+        <button class="btn" data-key="65289">Tab</button>
+        <button class="btn" data-key="65293">⏎</button>
+        <button class="btn" data-key="65288">⌫</button>
+        <button class="btn" data-key="32">Spacja</button>
+        <button class="btn" data-key="65361">←</button>
+        <button class="btn" data-key="65362">↑</button>
+        <button class="btn" data-key="65364">↓</button>
+        <button class="btn" data-key="65363">→</button>
+      </div>
+      <div id="touchpad" class="touchpad">Touchpad: przesuwaj palcem, stuknij = klik</div>
+      <div class="keys">
+        <button class="btn grow" data-click="1">Lewy klik</button>
+        <button class="btn grow" data-click="4">Prawy klik</button>
+        <button class="btn" data-double>2× klik</button>
+        <button class="btn" data-drag>Przeciąganie</button>
+        <button class="btn" data-click="8">Przewiń ↑</button>
+        <button class="btn" data-click="16">Przewiń ↓</button>
+      </div>
     </div>
   </main>
 

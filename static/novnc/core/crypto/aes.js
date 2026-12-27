@@ -1,3 +1,5 @@
+import { aes128EncryptBlock } from "./aes128.js";
+
 export class AESECBCipher {
     constructor() {
         this._key = null;
@@ -14,6 +16,10 @@ export class AESECBCipher {
     }
 
     async _importKey(key, extractable, keyUsages) {
+        if (!window.crypto.subtle) {
+            this._key = new Uint8Array(key);
+            return;
+        }
         this._key = await window.crypto.subtle.importKey(
             "raw", key, {name: "AES-CBC"}, extractable, keyUsages);
     }
@@ -24,6 +30,12 @@ export class AESECBCipher {
             return null;
         }
         const n = x.length / 16;
+        if (!window.crypto.subtle) {
+            for (let i = 0; i < n; i++) {
+                x.set(aes128EncryptBlock(this._key, x.subarray(i * 16, i * 16 + 16)), i * 16);
+            }
+            return x;
+        }
         for (let i = 0; i < n; i++) {
             const y = new Uint8Array(await window.crypto.subtle.encrypt({
                 name: "AES-CBC",

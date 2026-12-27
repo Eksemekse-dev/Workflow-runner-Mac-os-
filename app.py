@@ -1,9 +1,12 @@
 from __future__ import annotations
-import base64, hmac, ipaddress, io, itertools, json, os, re, secrets, shlex, shutil, subprocess, threading, time, uuid, urllib.request, zipfile
+import base64, hmac, ipaddress, io, itertools, json, os, re, secrets, shlex, shutil, subprocess, sys, threading, time, uuid, urllib.request, zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 import paramiko, yaml
-from flask_sock import Sock
+try:
+    from flask_sock import Sock
+except ImportError:  # po aktualizacji z poziomu aplikacji biblioteka może jeszcze nie być zainstalowana
+    Sock = None
 from scp import SCPClient
 from flask import Flask, abort, jsonify, render_template, request, send_file
 from expressions import EXPRESSION, condition, evaluate, interpolate, to_text
@@ -15,7 +18,7 @@ BUILDS.mkdir(exist_ok=True)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 app.config["SOCK_SERVER_OPTIONS"] = {"ping_interval": 25}
-sock = Sock(app)
+sock = Sock(app) if Sock else None
 desktop_tickets = {}  # jednorazowe bilety do WebSocketu pulpitu
 lock = threading.RLock()
 job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None, "ssh": None, "channel": None, "started_at": None, "finished_at": None,
@@ -587,6 +590,9 @@ def execute(repository, raw_workflow, jid, branch="", new_files=False):
             remote_run(client, git + "clean -fdx -e .build -e target")
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
+        # Skrypty z repozytoriów tworzonych na Windowsie często nie mają prawa uruchamiania.
+        remote_run(client, "find " + shlex.quote(remote_repo) + " -name '*.sh' -type f -exec chmod u+x {} +",
+                   label="chmod u+x dla plików .sh")
         state_dir = home.rstrip("/") + "/LocalActions-run/" + jid
         remote_run(client, "mkdir -p " + shlex.quote(state_dir + "/tmp"), label="przygotowanie katalogu roboczego")
         marker = state_dir + "/start"
@@ -628,6 +634,17 @@ def execute(repository, raw_workflow, jid, branch="", new_files=False):
             history.insert(0, snapshot())
             del history[20:]
 
+RESTART_CODE = 3
+
+def restart_after_update():
+    # Proces nadrzędny (patrz koniec pliku) po tym kodzie uruchomi serwer od nowa.
+    time.sleep(1.25)
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    os._exit(RESTART_CODE)
+
 @app.post("/api/update")
 def update_app():
     """Update app files, preserving local credentials and generated data."""
@@ -666,7 +683,10 @@ def update_app():
                 updated.append(relative)
         if not updated:
             raise ValueError("Nie znaleziono plików do aktualizacji.")
-        return jsonify({"ok": True, "updated": updated, "skipped": skipped, "restart_required": "app.py" in updated})
+        restart = any(x in updated for x in ("app.py", "expressions.py", "requirements.txt"))
+        if restart:
+            threading.Thread(target=restart_after_update, daemon=True).start()
+        return jsonify({"ok": True, "updated": updated, "skipped": skipped, "restart_required": restart})
     except Exception as exc:
         return jsonify({"ok": False, "error": "Aktualizacja nie powiodła się: " + str(exc)}), 400
 
@@ -808,6 +828,8 @@ def terminal():
 def desktop_ticket():
     if not request.is_json:
         abort(400)
+    if not sock:
+        return jsonify({"ok": False, "error": "Brak biblioteki: python -m pip install -r requirements.txt i uruchom aplikację ponownie."}), 400
     ticket = secrets.token_urlsafe(24)
     with lock:
         for old in [k for k, expires in desktop_tickets.items() if expires < time.time()]:
@@ -815,7 +837,6 @@ def desktop_ticket():
         desktop_tickets[ticket] = time.time() + 30
     return jsonify({"ok": True, "ticket": ticket})
 
-@sock.route("/ws/desktop")
 def desktop_socket(ws):
     """Tunel WebSocket -> SSH -> Udostępnianie ekranu (VNC) na Macu."""
     client = None
@@ -853,6 +874,9 @@ def desktop_socket(ws):
     finally:
         channel.close()
         client.close()
+
+if sock:
+    sock.route("/ws/desktop")(desktop_socket)
 
 @app.get("/api/status")
 def status():
@@ -1173,6 +1197,16 @@ def push_project(name):
 
 
 if __name__ == "__main__":
+    # Nadzorca: uruchamia serwer jako osobny proces i wznawia go po aktualizacji, w tym samym oknie.
+    if os.environ.get("LOCALACTIONS_SERVER") != "1":
+        environment = {**os.environ, "LOCALACTIONS_SERVER": "1"}
+        try:
+            while True:
+                code = subprocess.call([sys.executable, *sys.argv], env=environment)
+                if code != RESTART_CODE:
+                    sys.exit(code)
+        except KeyboardInterrupt:
+            sys.exit(0)
     print("LocalActions: http://127.0.0.1:5000 (LAN: http://<IP-WINDOWS>:5000)")
     print("Hasło dla innych urządzeń (login dowolny): " + panel_password())
     app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)

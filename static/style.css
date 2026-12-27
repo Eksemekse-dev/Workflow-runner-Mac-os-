@@ -66,6 +66,10 @@ summary{padding:10px 16px;cursor:pointer;border-top:1px solid var(--line)}
 .wide{max-width:1280px;margin:0 auto;padding:24px}
 .term{height:55vh;overflow:auto;margin:0;padding:12px 16px;background:var(--dark)}
 .term-form{display:flex;gap:8px;padding:8px;flex-wrap:wrap}.term-form input{flex:1;min-width:180px;margin:0}
-#screen-box{background:var(--dark)}#screen{height:70vh;display:none}#screen.on{display:block}
-#screen-box:fullscreen #screen{height:calc(100vh - 56px)}
+#screen-box{background:var(--dark)}#screen{height:55vh;display:none}#screen.on{display:block}
+#screen-box:fullscreen #screen{height:100vh}
 @media(max-width:760px){.wide{padding:14px}input,select,textarea{font-size:16px}}
+.keys{display:flex;flex-wrap:wrap;gap:6px;padding:0 8px 8px}.keys input{margin:0}.keys .grow{flex:1}
+#desktop-controls{margin-top:12px}
+.touchpad{margin:0 8px 8px;height:180px;display:grid;place-items:center;border:1px dashed var(--line);border-radius:8px;background:var(--panel);color:var(--muted);font-size:12px;touch-action:none;user-select:none;-webkit-user-select:none;cursor:move;text-align:center}
+.pointer-marker{position:absolute;width:14px;height:14px;margin:-7px 0 0 -7px;border:2px solid #fff;border-radius:50%;background:#f85149aa;pointer-events:none;z-index:5}
