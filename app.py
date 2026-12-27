@@ -270,6 +270,15 @@ def execute(repository, raw_workflow, jid):
             remote_run(client, "git clone --depth 1 " + shlex.quote(clone_url) + " " + shlex.quote(remote_repo), timeout=600)
         else:
             log("Repozytorium istnieje na Macu — używam istniejącej kopii.")
+
+        # Git repositories may contain shell scripts without the executable bit.
+        # Normalize script permissions on the remote checkout before build steps.
+        log("Ustawianie uprawnień wykonywania dla skryptów .sh...")
+        remote_run(
+            client,
+            "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -type f -name '*.sh' -exec chmod u+x {} +",
+            timeout=120,
+        )
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
         for step in parsed["plan"]:
