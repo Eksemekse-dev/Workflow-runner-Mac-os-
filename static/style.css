@@ -29,3 +29,69 @@
 .editor-toolbar .button{width:auto}
 .file-editor{height:300px;margin:9px 0;font-size:12px;white-space:pre;overflow:auto}
 @media(max-width:720px){.workspace-columns{grid-template-columns:1fr}.project-actions{flex-direction:column}.workspace-actions{flex-direction:column}}
+
+
+/* Refined responsive workspace */
+:root{--surface:#141b28;--surface-2:#0b111c;--line-soft:#29364a;--blue-soft:#263654}
+html{scroll-behavior:smooth;scroll-padding-top:18px}
+body{background:radial-gradient(ellipse at 50% -18%,#263451 0,transparent 42%),#0a0e16}
+.shell{max-width:1120px;padding:24px 28px 48px}
+.topbar{position:sticky;top:0;z-index:20;margin:0 -28px;padding:12px 28px;background:#0c111beF;backdrop-filter:blur(16px);border-bottom:1px solid #293449}
+.brand-icon{box-shadow:inset 0 1px #ffffff18,0 8px 24px #0004}
+.intro{padding:42px 0 25px}
+.intro h1{max-width:780px}
+.panel{padding:25px;border-color:#273247;background:linear-gradient(145deg,#171f2eF2,#111824F5);box-shadow:0 16px 44px #0003}
+.section-heading{margin-bottom:18px}
+.section-heading h2{font-size:18px}
+.step-number{width:30px;height:30px;border:1px solid #3a4b6a;background:#202d44}
+input,textarea,.workspace-columns select{border-color:#344158;background:#0b111b}
+input,textarea{font-size:14px}
+textarea{min-height:240px;padding:16px;line-height:1.65}
+#workflow{min-height:320px}
+.button{min-height:42px;padding:11px 16px;font-size:12px}
+.button:focus-visible,.workflow-entry:focus-visible,.tree-entry:focus-visible{outline:2px solid #91aaff;outline-offset:2px}
+.primary{background:linear-gradient(135deg,#91aaff,#6e8df0);box-shadow:0 5px 16px #5978dc30}
+.analysis{padding:17px 18px;border-color:#3a4d6c;background:#101a2a;font-size:13px;line-height:1.6}
+.analysis p{margin:10px 0}
+.analysis ul{padding-left:22px}
+.analysis li{margin:5px 0;overflow-wrap:anywhere}
+.analysis .bad{color:#ffb1b1}
+.workspace-columns{gap:24px}
+.workflow-list,.file-tree{max-height:280px;padding:10px;background:#0a101a;border-color:#334057}
+.workflow-entry,.tree-entry{padding:9px 10px;font-size:12px}
+.file-editor{min-height:320px}
+.connection-meta{font-size:13px}
+.notice{border-radius:0 9px 9px 0;background:#211e18;padding:12px 14px;font-size:12px;line-height:1.6}
+.console{height:260px;font-size:12px}
+.empty-state{padding:28px}
+footer{padding-top:28px}
+@media(max-width:720px){
+ .shell{padding:12px 12px 30px}
+ .topbar{margin:0 -12px;padding:10px 12px;gap:8px}
+ .brand{font-size:17px}
+ .brand-icon{width:38px;height:38px}
+ .top-actions{gap:6px}
+ .top-actions .button{font-size:10px;padding:8px 9px;min-height:36px}
+ .local-pill{font-size:9px;padding:5px 7px;letter-spacing:.5px}
+ .intro{padding:30px 2px 18px}
+ .intro h1{font-size:clamp(32px,9vw,44px);letter-spacing:-1.5px}
+ .intro p{font-size:14px}
+ .panel{padding:16px;margin:12px 0;border-radius:14px}
+ .section-heading{align-items:center;margin-bottom:15px}
+ .section-heading h2{font-size:16px}
+ .section-heading>div{gap:9px}
+ label{font-size:12px;margin-top:13px}
+ input,textarea,.workspace-columns select{font-size:16px}
+ textarea{min-height:250px}
+ #workflow{min-height:300px}
+ .actions{display:grid;grid-template-columns:1fr;gap:8px}
+ .actions .button{width:100%}
+ .workspace-columns{gap:16px}
+ .file-editor{min-height:260px}
+ .analysis{font-size:12px;padding:13px}
+ .console{height:220px;font-size:11px}
+ .console-actions{gap:10px}
+}
+@media(min-width:900px){
+ .workspace-columns{grid-template-columns:minmax(260px,.78fr) minmax(0,1.22fr)}
+}

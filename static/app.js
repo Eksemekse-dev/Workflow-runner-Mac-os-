@@ -185,25 +185,9 @@ updateButton.addEventListener("click", async () => {
   updateButton.textContent = "Aktualizuję…";
   try {
     const result = await api("/api/update", {});
-    if (result.restart_required) {
-      updateButton.textContent = "Uruchamiam ponownie…";
-      // Give Flask time to replace itself, then wait until the new process answers.
-      await new Promise(resolve => setTimeout(resolve, 3000));
-      const deadline = Date.now() + 60000;
-      while (Date.now() < deadline) {
-        try {
-          const response = await fetch("/api/connection", {cache: "no-store"});
-          if (response.ok) {
-            location.reload();
-            return;
-          }
-        } catch (_) {}
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
-      throw new Error("Aplikacja została zaktualizowana, ale serwer nie uruchomił się ponownie. Sprawdź okno Terminala.");
-    }
-    alert("Zaktualizowano " + result.updated.length + " plików. Odświeżam stronę.");
-    location.reload();
+    alert("Zaktualizowano " + result.updated.length + " plików.\n" +
+      (result.restart_required ? "Wymagany restart: zatrzymaj Flask przez Ctrl+C i uruchom ponownie python app.py." : "Odświeżam stronę."));
+    if (!result.restart_required) location.reload();
   } catch (error) {
     alert(error.message);
   } finally {
