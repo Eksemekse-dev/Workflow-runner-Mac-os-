@@ -1,5 +1,5 @@
 from __future__ import annotations
-import base64, hmac, ipaddress, io, json, os, re, secrets, shlex, shutil, subprocess, threading, time, uuid, urllib.request, zipfile
+import base64, hmac, ipaddress, io, itertools, json, os, re, secrets, shlex, shutil, subprocess, threading, time, uuid, urllib.request, zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 import paramiko, yaml
@@ -171,6 +171,56 @@ def ordered_jobs(jobs):
         visit(jid, set())
     return result
 
+def matrix_combinations(matrix):
+    if not isinstance(matrix, dict):
+        raise ValueError("matrix musi być wpisane wprost w YAML (bez wyrażeń typu fromJSON).")
+    axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    if any(not isinstance(v, list) for v in axes.values()):
+        raise ValueError("Każda oś matrix musi być listą.")
+    combos = [dict(zip(axes, values)) for values in itertools.product(*axes.values())] if axes else []
+    combos = [c for c in combos
+              if not any(all(c.get(k) == v for k, v in rule.items()) for rule in matrix.get("exclude") or [])]
+    extra = []
+    for item in matrix.get("include") or []:
+        matching = [c for c in combos if all(c[k] == v for k, v in item.items() if k in axes)]
+        for combo in matching:
+            combo.update(item)
+        if not matching:
+            extra.append(dict(item))
+    combos += extra
+    if len(combos) > 30:
+        raise ValueError("matrix ma więcej niż 30 wariantów.")
+    return combos
+
+def apply_matrix(node, values, key=None):
+    """Wstawia wartości matrix do wszystkich tekstów joba."""
+    if isinstance(node, dict):
+        return {k: apply_matrix(v, values, k) for k, v in node.items() if k != "strategy"}
+    if isinstance(node, list):
+        return [apply_matrix(v, values) for v in node]
+    if not isinstance(node, str):
+        return node
+    def text(name):
+        value = values.get(name, "")
+        return str(value).lower() if isinstance(value, bool) else str(value)
+    node = re.sub(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", lambda m: text(m[1]), node)
+    if key == "if":  # np. matrix.target == 'x'
+        node = re.sub(r"matrix\.([\w-]+)", lambda m: repr(text(m[1])), node)
+        match = re.fullmatch(r"\s*(?:\$\{\{)?\s*'([^']*)'\s*(==|!=)\s*'([^']*)'\s*(?:\}\})?\s*", node)
+        if match:
+            return "success()" if (match[1] == match[3]) == (match[2] == "==") else "false"
+    return node
+
+def expand_jobs(jobs):
+    for jid, definition in ordered_jobs(jobs):
+        matrix = (definition.get("strategy") or {}).get("matrix")
+        if matrix is None:
+            yield str(jid), definition
+            continue
+        for values in matrix_combinations(matrix):
+            label = f"{jid} ({', '.join(str(v) for v in values.values())})"
+            yield label, apply_matrix(definition, values)
+
 def inspect_workflow(raw):
     if not raw or len(raw) > 250000:
         raise ValueError("Workflow jest pusty albo przekracza limit 250 KB.")
@@ -190,19 +240,19 @@ def inspect_workflow(raw):
     def defaults(node):
         return ((node.get("defaults") or {}).get("run") or {})
 
-    for jid, definition in ordered_jobs(data["jobs"]):
+    for jid, definition in expand_jobs(data["jobs"]):
         runner = definition.get("runs-on")
         runners = runner if isinstance(runner, list) else [runner]
         if not any(isinstance(x, str) and x.lower().startswith("macos") for x in runners):
             raise ValueError(f"Job '{jid}' nie używa runnera macOS.")
-        if definition.get("strategy"):
-            unsupported.append(f"Job {jid}: matrix/strategy nie jest obsługiwane.")
         if definition.get("if") is not None:
             warnings.append(f"Job {jid}: warunek 'if' jest ignorowany.")
         for number, step in enumerate(definition.get("steps") or [], 1):
             where = f"{jid}, krok {number}"
             if not isinstance(step, dict):
                 unsupported.append(f"{where}: nieprawidłowy krok.")
+                continue
+            if str(step.get("if")).strip().lower() == "false":
                 continue
             if "uses" in step:
                 action = str(step["uses"])
