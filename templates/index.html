@@ -21,6 +21,8 @@
     <nav class="tabs">
       <button class="tab active" data-tab="actions">▶ Actions</button>
       <button class="tab" data-tab="code">‹› Code</button>
+      <button class="tab" data-tab="terminal">$_ Terminal</button>
+      <button class="tab" data-tab="desktop">🖥 Pulpit</button>
       <button class="tab" data-tab="settings">⚙ Settings</button>
     </nav>
   </header>
@@ -31,12 +33,22 @@
       <h3>Actions</h3>
       <div id="project-workflows" class="side-list"></div>
       <button id="custom-workflow" class="side-item">＋ Własny workflow (YAML)</button>
+      <h3 class="side-title">Skrypty .sh</h3>
+      <div id="project-scripts" class="side-list scripts"></div>
     </aside>
     <section>
       <div id="workflow-view">
         <div class="title-row">
           <div><h2 id="wf-title">Wszystkie workflow</h2><div id="wf-path" class="muted">Wybierz workflow z listy po lewej.</div></div>
           <button id="start" class="btn primary" disabled>▶ Run workflow</button>
+        </div>
+        <div id="script-card" class="card hidden">
+          <div class="card-body">
+            <label for="script-args">Argumenty (opcjonalnie)</label>
+            <input id="script-args" autocapitalize="off" autocorrect="off" spellcheck="false">
+          </div>
+          <pre id="script-content" class="script-preview"></pre>
+          <div class="note">Skrypt z GitHuba (wybrana gałąź) rusza w głównym katalogu projektu. Po zakończeniu pliki, które zbudował w projekcie, pobierzesz w Artifacts.</div>
         </div>
         <div id="editor-card" class="card hidden">
           <div class="card-body">
@@ -90,6 +102,43 @@
     </section>
   </main>
 
+  <main id="view-terminal" class="view wide hidden">
+    <div class="card">
+      <div class="card-head"><span id="term-cwd" class="mono">~</span><button id="term-clear" class="btn">Wyczyść</button></div>
+      <pre id="term-output" class="term"></pre>
+      <form id="term-form" class="term-form">
+        <input id="term-input" placeholder="Komenda, np. ls -la" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
+        <button class="btn primary">Wyślij</button>
+      </form>
+      <div class="note">Komendy bez interakcji (bez pytań o hasło), limit 120 s. ↑ przywraca poprzednią.</div>
+    </div>
+  </main>
+
+  <main id="view-desktop" class="view wide hidden">
+    <div class="buttons">
+      <button id="desktop-connect" class="btn primary">Połącz z pulpitem</button>
+      <button id="desktop-disconnect" class="btn danger hidden">Rozłącz</button>
+      <button id="desktop-full" class="btn">Pełny ekran</button>
+      <span id="desktop-status" class="muted">Wymaga włączonego Udostępniania ekranu na Macu.</span>
+    </div>
+    <form id="desktop-login" class="card card-body hidden">
+      <label for="vnc-user">Użytkownik Maca</label><input id="vnc-user" autocapitalize="off" autocorrect="off">
+      <label for="vnc-pass">Hasło</label><input id="vnc-pass" type="password">
+      <button class="btn primary">Zaloguj</button>
+    </form>
+    <div id="screen-box">
+      <div id="screen"></div>
+      <form id="desktop-keys" class="term-form hidden">
+        <input id="desktop-text" placeholder="Tekst do wpisania na Macu" autocapitalize="off" autocorrect="off" autocomplete="off">
+        <button class="btn">Wpisz</button>
+        <button type="button" class="btn" data-key="65293">⏎</button>
+        <button type="button" class="btn" data-key="65288">⌫</button>
+        <button type="button" class="btn" data-key="65307">Esc</button>
+        <button type="button" class="btn" data-key="65289">Tab</button>
+      </form>
+    </div>
+  </main>
+
   <main id="view-settings" class="view narrow hidden">
     <div class="card">
       <div class="card-head"><span>Połączenie z Maciem</span></div>
@@ -116,5 +165,6 @@
     </div>
   </main>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script type="module" src="{{ url_for('static', filename='desktop.js') }}"></script>
 </body>
 </html>

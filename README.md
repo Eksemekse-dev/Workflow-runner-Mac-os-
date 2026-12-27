@@ -84,6 +84,12 @@ Every `run` block is executed on the Mac as a shell script. Supported: `env`, `d
 
 Because commands are unrestricted, devices other than the computer running the panel must log in (any username; the password is printed at startup and stored in `panel_password.txt`). The connection is plain HTTP, so use it only on a trusted network.
 
+## Scripts, terminal and remote desktop
+
+- **.sh scripts** of the selected project run like a one-step workflow; files they build inside the project can be downloaded.
+- **Terminal** runs single non-interactive commands on the Mac (120 s limit).
+- **Pulpit** shows the Mac screen in the browser (noVNC, MPL-2.0, in `static/novnc/`), tunnelled over SSH to port 5900. Enable Screen Sharing on the Mac. After updating, run `python -m pip install -r requirements.txt`.
+
 ## In-app updater
 
 The “Aktualizuj aplikację” button downloads the latest `main` branch archive and replaces application files. It skips `mac_connection.txt`, `.venv`, `.git`, `builds`, `repositories`, `gh` credentials, and Python cache folders. If `app.py` changes, stop Flask with Ctrl+C and start it again with `python app.py`.

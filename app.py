@@ -3,6 +3,7 @@ import base64, hmac, ipaddress, io, itertools, json, os, re, secrets, shlex, shu
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 import paramiko, yaml
+from flask_sock import Sock
 from scp import SCPClient
 from flask import Flask, abort, jsonify, render_template, request, send_file
 from expressions import EXPRESSION, condition, evaluate, interpolate, to_text
@@ -13,6 +14,9 @@ CONFIG_FILE = ROOT / "mac_connection.txt"
 BUILDS.mkdir(exist_ok=True)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+app.config["SOCK_SERVER_OPTIONS"] = {"ping_interval": 25}
+sock = Sock(app)
+desktop_tickets = {}  # jednorazowe bilety do WebSocketu pulpitu
 lock = threading.RLock()
 job = {"id": None, "status": "idle", "logs": [], "artifacts": [], "error": None, "ssh": None, "channel": None, "started_at": None, "finished_at": None,
        "steps": [], "workflow_name": None, "repository": None}
@@ -76,6 +80,13 @@ def local_network_only():
     if not allowed_client or not allowed_host:
         abort(403)
     # Panel wykonuje dowolne komendy na Macu, więc spoza tego komputera wymaga hasła.
+    # Pulpit: przeglądarki (Safari) nie zawsze wysyłają hasło przy WebSocket, więc używa biletu.
+    if request.path == "/ws/desktop":
+        with lock:
+            expires = desktop_tickets.pop(request.args.get("ticket", ""), 0)
+        if expires < time.time():
+            abort(403)
+        return
     if not client_ip.is_loopback:
         auth = request.authorization
         given = (auth.password or "") if auth else ""
@@ -479,7 +490,7 @@ def remote_run(client, command, timeout=3600, label=None):
         raise RuntimeError(f"Zdalna komenda zakończyła się kodem {code}.")
     return
 
-def remote_artifacts(client, remote_repo, jid, extra_paths=(), scan=True):
+def remote_artifacts(client, remote_repo, jid, extra_paths=(), scan=True, newer=None):
     _, home_stream, _ = client.exec_command("printf %s \"$HOME\"")
     home = home_stream.read().decode("utf-8", errors="replace").strip()
     remote_out = home.rstrip("/") + f"/LocalActions-artifacts/{jid}"
@@ -499,6 +510,8 @@ def remote_artifacts(client, remote_repo, jid, extra_paths=(), scan=True):
         full = remote_repo + "/" + pattern
         command += ("; find " + shlex.quote(remote_repo) + " -type f \\( -path " + shlex.quote(full)
                     + " -o -path " + shlex.quote(full + "/*") + " \\) -print")
+    if newer:  # skrypt .sh: tylko to, co powstało lub zmieniło się w trakcie uruchomienia
+        command = new_files_command(remote_repo, newer)
     _, stdout, _ = client.exec_command(command, timeout=120)
     found = list(dict.fromkeys(stdout.read().decode("utf-8", errors="replace").splitlines()))
     scp_client = SCPClient(client.get_transport())
@@ -509,7 +522,7 @@ def remote_artifacts(client, remote_repo, jid, extra_paths=(), scan=True):
             if not remote_path:
                 continue
             base = remote_path.rstrip("/").split("/")[-1]
-            is_bundle = base.endswith(".app") or base.endswith(".xcarchive")
+            is_bundle = base.endswith((".app", ".xcarchive", ".framework"))
             if is_bundle:
                 local_name = base + ".zip"
                 remote_file = remote_out + "/" + str(index) + "_" + local_name
@@ -525,7 +538,18 @@ def remote_artifacts(client, remote_repo, jid, extra_paths=(), scan=True):
         scp_client.close()
     return results
 
-def execute(repository, raw_workflow, jid, branch=""):
+def new_files_command(remote_repo, marker):
+    """Gotowe paczki nowsze niż znacznik; gdy ich brak, wszystkie nowe pliki (do 50)."""
+    repo, mark = shlex.quote(remote_repo), shlex.quote(marker)
+    packages = " -o ".join(f"-iname '*.{x}'" for x in ("ipa", "tipa", "deb", "dylib", "a", "pkg", "dmg", "zip"))
+    bundles = "-name '*.app' -o -name '*.xcarchive' -o -name '*.framework'"
+    skip = f"find {repo} \\( -name .git -o -name .build -o -name DerivedData -o -name node_modules \\) -prune -o"
+    return (f"found=$({skip} \\( -type d \\( {bundles} \\) -newer {mark} -print -prune \\) "
+            f"-o \\( -type f -newer {mark} \\( {packages} \\) -print \\)); "
+            f'if [ -n "$found" ]; then printf \'%s\\n\' "$found"; '
+            f"else {skip} -type f -newer {mark} -print | head -50; fi")
+
+def execute(repository, raw_workflow, jid, branch="", new_files=False):
     client = None
     try:
         owner, name, clone_url = github_repo(repository)
@@ -565,9 +589,12 @@ def execute(repository, raw_workflow, jid, branch=""):
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
         state_dir = home.rstrip("/") + "/LocalActions-run/" + jid
         remote_run(client, "mkdir -p " + shlex.quote(state_dir + "/tmp"), label="przygotowanie katalogu roboczego")
+        marker = state_dir + "/start"
+        remote_run(client, "touch " + shlex.quote(marker), label="znacznik czasu startu")
         errors, upload_paths = run_plan(client, parsed, remote_repo, state_dir, f"{owner}/{name}")
         begin_step(len(job["steps"]) - 1)
-        artifacts = remote_artifacts(client, remote_repo, jid, upload_paths, scan=not parsed["uploads"])
+        artifacts = remote_artifacts(client, remote_repo, jid, upload_paths, scan=not parsed["uploads"],
+                                     newer=marker if new_files else None)
         with lock:
             job["artifacts"] = artifacts
             if job["status"] != "stopping":
@@ -681,7 +708,9 @@ def analyze():
 
 @app.post("/api/start")
 def start():
-    body = request.get_json(silent=True) or {}
+    return launch(request.get_json(silent=True) or {})
+
+def launch(body, new_files=False):
     with lock:
         if job["status"] in ("running", "stopping"):
             return jsonify({"ok": False, "error": "Build już trwa."}), 409
@@ -702,8 +731,128 @@ def start():
                     "ssh": None, "channel": None, "started_at": time.time(), "finished_at": None,
                     "steps": [], "workflow_name": parsed["name"], "branch": branch,
                     "repository": "/".join(github_repo(body["repository"])[:2])})
-    threading.Thread(target=execute, args=(body["repository"], body["workflow"], jid, branch), daemon=True).start()
+    threading.Thread(target=execute, args=(body["repository"], body["workflow"], jid, branch, new_files), daemon=True).start()
     return jsonify({"ok": True, "job_id": jid})
+
+@app.get("/api/projects/<name>/scripts")
+def project_scripts(name):
+    try:
+        root = local_repo_path(name)
+        found = []
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in (".git", ".build", "node_modules", "target")]
+            found += [(Path(folder) / f).relative_to(root).as_posix() for f in files
+                      if f.endswith(".sh") and not (Path(folder) / f).is_symlink()]
+        return jsonify({"ok": True, "scripts": sorted(found)[:200]})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+@app.post("/api/start-script")
+def start_script():
+    """Uruchamia plik .sh z projektu tak jak workflow z jednym krokiem."""
+    body = request.get_json(silent=True) or {}
+    try:
+        root = local_repo_path(body.get("project", ""))
+        path = str(body.get("path", ""))
+        target = safe_project_file(root, path)
+        if not path.endswith(".sh") or not target.is_file():
+            raise ValueError("Wybierz istniejący plik .sh.")
+        arguments = shlex.split(str(body.get("args", "")))
+        if "${{" in path + " ".join(arguments):
+            raise ValueError("Niedozwolone znaki w argumentach.")
+        file = shlex.quote("./" + path)
+        args = " ".join(shlex.quote(x) for x in arguments)
+        run = (f"if head -c 2 {file} | grep -q '#!'; then chmod +x {file}; {file} {args}; "
+               f"else bash {file} {args}; fi")
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    workflow = yaml.safe_dump({"name": path, "jobs": {"script": {"runs-on": "macos", "steps": [{"name": path, "run": run}]}}})
+    repository = "https://github.com/" + root.name.replace("__", "/", 1)
+    return launch({"repository": repository, "workflow": workflow, "branch": body.get("branch")}, new_files=True)
+
+@app.post("/api/terminal")
+def terminal():
+    """Pojedyncza komenda na Macu; katalog roboczy jest pamiętany po stronie przeglądarki."""
+    body = request.get_json(silent=True) or {}
+    command, cwd = str(body.get("command", "")).strip(), str(body.get("cwd", ""))
+    if not command:
+        return jsonify({"ok": False, "error": "Wpisz komendę."}), 400
+    wrapper = ('export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:$HOME/.cargo/bin"\n'
+               "trap 'printf \"\\n\\001%s\" \"$PWD\"' EXIT\n"
+               + ("cd " + shlex.quote(cwd) + " || exit 1\n" if cwd else "cd\n") + command + "\n")
+    client = None
+    try:
+        client, _ = connect_mac()
+        _, stdout, _ = client.exec_command("bash -c " + shlex.quote(wrapper) + " </dev/null", timeout=120)
+        channel = stdout.channel
+        channel.set_combine_stderr(True)
+        output, deadline, note = b"", time.time() + 120, ""
+        while not (channel.exit_status_ready() and not channel.recv_ready()):
+            if channel.recv_ready():
+                output = (output + channel.recv(65536))[-200000:]
+            elif time.time() > deadline:
+                note = "\n[przerwano po 120 s; dłuższe zadania uruchamiaj jako skrypt .sh]"
+                break
+            else:
+                time.sleep(0.05)
+        code = None if note else channel.recv_exit_status()
+        text, _, new_cwd = output.decode("utf-8", errors="replace").partition("\x01")
+        return jsonify({"ok": True, "output": text.rstrip("\n") + note, "code": code, "cwd": new_cwd or cwd})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        if client:
+            client.close()
+
+@app.post("/api/desktop/ticket")
+def desktop_ticket():
+    if not request.is_json:
+        abort(400)
+    ticket = secrets.token_urlsafe(24)
+    with lock:
+        for old in [k for k, expires in desktop_tickets.items() if expires < time.time()]:
+            del desktop_tickets[old]
+        desktop_tickets[ticket] = time.time() + 30
+    return jsonify({"ok": True, "ticket": ticket})
+
+@sock.route("/ws/desktop")
+def desktop_socket(ws):
+    """Tunel WebSocket -> SSH -> Udostępnianie ekranu (VNC) na Macu."""
+    client = None
+    try:
+        client, _ = connect_mac()
+        channel = client.get_transport().open_channel("direct-tcpip", ("127.0.0.1", 5900), ("127.0.0.1", 0), timeout=10)
+    except Exception as exc:
+        if client:
+            client.close()
+        ws.close(1011, ("Brak połączenia z ekranem Maca: " + str(exc))[:100])
+        return
+
+    def from_mac():
+        try:
+            while True:
+                data = channel.recv(65536)
+                if not data:
+                    break
+                ws.send(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=from_mac, daemon=True).start()
+    try:
+        while True:
+            data = ws.receive()
+            if data is None:
+                break
+            channel.sendall(data.encode() if isinstance(data, str) else data)
+    finally:
+        channel.close()
+        client.close()
 
 @app.get("/api/status")
 def status():

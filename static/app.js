@@ -3,7 +3,7 @@ const repo = $("repository"), yamlBox = $("workflow-yaml");
 const startButton = $("start"), stopButton = $("stop");
 const localProjects = $("local-projects"), fileTree = $("file-tree"), editor = $("file-editor");
 let selectedProject = "", selectedFile = "", selectedWorkflow = "";
-let openRun = "", poller = null, analysisNo = 0;
+let openRun = "", poller = null, analysisNo = 0, selectedScript = "";
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -36,7 +36,7 @@ const on = (id, handler) => $(id).addEventListener("click", () => Promise.resolv
 /* zakładki */
 function showTab(name) {
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
-  ["actions", "code", "settings"].forEach(v => $("view-" + v).classList.toggle("hidden", v !== name));
+  ["actions", "code", "terminal", "desktop", "settings"].forEach(v => $("view-" + v).classList.toggle("hidden", v !== name));
 }
 document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
@@ -79,7 +79,40 @@ async function analyze() {
 }
 on("analyze", analyze);
 
+function leaveScript() {
+  selectedScript = "";
+  $("script-card").classList.add("hidden");
+}
+async function selectScript(path, button) {
+  const file = await api(projectUrl("/file?path=" + encodeURIComponent(path)));
+  invalidate();
+  selectedWorkflow = ""; selectedScript = path;
+  markActive(button);
+  $("wf-title").textContent = path.split("/").pop();
+  $("wf-path").textContent = path;
+  $("script-content").textContent = file.content;
+  $("script-args").value = "";
+  $("editor-card").classList.add("hidden");
+  $("script-card").classList.remove("hidden");
+  startButton.textContent = "▶ Uruchom skrypt";
+  startButton.disabled = false;
+  showWorkflowView();
+}
+async function loadScripts() {
+  const project = selectedProject, list = $("project-scripts");
+  const data = await api(projectUrl("/scripts"));
+  if (project !== selectedProject) return;
+  list.replaceChildren();
+  if (!data.scripts.length) list.append(el("div", "muted", "Brak plików .sh w projekcie."));
+  data.scripts.forEach(path => {
+    const button = el("button", "side-item" + (path === selectedScript ? " active" : ""), "📜 " + path);
+    button.addEventListener("click", () => selectScript(path, button).catch(fail));
+    list.append(button);
+  });
+}
 async function selectWorkflow(item, button) {
+  leaveScript();
+  startButton.textContent = "▶ Run workflow";
   const file = await api(projectUrl("/file?path=" + encodeURIComponent(item.path)));
   selectedWorkflow = item.path;
   markActive(button);
@@ -93,6 +126,8 @@ async function selectWorkflow(item, button) {
   await analyze();
 }
 on("custom-workflow", () => {
+  leaveScript();
+  startButton.textContent = "▶ Run workflow";
   selectedWorkflow = "";
   markActive($("custom-workflow"));
   $("wf-title").textContent = "Własny workflow";
@@ -107,6 +142,12 @@ on("custom-workflow", () => {
 on("start", async () => {
   startButton.disabled = true;
   try {
+    if (selectedScript) {
+      const data = await api("/api/start-script", {project: selectedProject, path: selectedScript,
+                                                   args: $("script-args").value, branch: $("branches").value});
+      await showRun(data.job_id);
+      return;
+    }
     const url = repo.value.trim();
     // gałąź dotyczy tylko projektu wybranego u góry, nie ręcznie wpisanego adresu
     const own = url === "https://github.com/" + selectedProject.replace("__", "/");
@@ -241,6 +282,7 @@ async function loadProjects(selectName) {
   ["project-pull", "project-push", "new-file"].forEach(id => $(id).disabled = !selectedProject);
   const list = $("project-workflows"); list.replaceChildren();
   const project = data.projects.find(p => p.name === selectedProject);
+  if (!project) $("project-scripts").replaceChildren();
   if (!project) { fileTree.textContent = "Brak sklonowanych projektów."; return; }
   if (!project.workflows.length) list.append(el("div", "muted", "Nie znaleziono workflow w .github/workflows."));
   project.workflows.forEach(w => {
@@ -250,6 +292,7 @@ async function loadProjects(selectName) {
     list.append(button);
   });
   await loadTree("");
+  await loadScripts();
   await loadBranches();
 }
 async function loadBranches() {
@@ -284,6 +327,8 @@ function resetEditor() {
   $("save-file").disabled = true; $("editor-path").textContent = "Nie wybrano pliku";
 }
 function resetProjectView() {
+  leaveScript();
+  startButton.textContent = "▶ Run workflow";
   selectedWorkflow = "";
   resetEditor(); invalidate(); yamlBox.value = ""; repo.value = "";
   $("editor-card").classList.add("hidden");
@@ -391,6 +436,36 @@ on("update-app", async () => {
   if (result.restart_required) alert("Zaktualizowano. Zatrzymaj Flask (Ctrl+C) i uruchom ponownie python app.py.");
   else location.reload();
 });
+
+/* terminal */
+let termCwd = "", termHistory = [], termIndex = 0;
+const termInput = $("term-input"), termOutput = $("term-output");
+function termPrint(text) {
+  termOutput.textContent = (termOutput.textContent + text + "\n").slice(-200000);
+  termOutput.scrollTop = termOutput.scrollHeight;
+}
+$("term-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const command = termInput.value.trim();
+  if (!command || termInput.readOnly) return;
+  termHistory.push(command); termIndex = termHistory.length;
+  termInput.value = ""; termInput.readOnly = true;
+  termPrint("$ " + command);
+  try {
+    const data = await api("/api/terminal", {command, cwd: termCwd});
+    termCwd = data.cwd; $("term-cwd").textContent = termCwd || "~";
+    if (data.output) termPrint(data.output);
+    if (data.code) termPrint("[kod wyjścia " + data.code + "]");
+  } catch (error) { termPrint("Błąd: " + error.message); }
+  finally { termInput.readOnly = false; }
+});
+termInput.addEventListener("keydown", (event) => {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  event.preventDefault();
+  termIndex = Math.max(0, Math.min(termHistory.length, termIndex + (event.key === "ArrowUp" ? -1 : 1)));
+  termInput.value = termHistory[termIndex] || "";
+});
+on("term-clear", () => { termOutput.textContent = ""; });
 
 loadConnection().catch(fail);
 checkGithub().catch(fail);
