@@ -78,11 +78,17 @@ The GitHub workspace uses the official GitHub CLI authentication on Windows. The
 
 The editor limits text files to 1 MB and blocks path traversal and symlink edits. Pull is fast-forward-only and refuses to overwrite uncommitted changes. Review changes before pushing.
 
-## Current limitations
+## Workflow support
 
-This is not a full GitHub Actions implementation. It accepts macOS jobs, a limited set of Swift/Xcode commands, and these explicit Theos steps: cloning the official Theos repository to `$HOME/theos`, setting `THEOS` for `make package FINALPACKAGE=1`, and recognizing `actions/upload-artifact` while collecting generated `.deb` packages. Other shell commands, arbitrary shell operators, environment expressions, matrices, secrets, caches, and job dependencies are not implemented. Existing remote repository folders are reused without automatically pulling changes.
+Every `run` block is executed on the Mac as a shell script. Supported: `env`, `defaults`, `working-directory`, `needs`, `strategy.matrix`, `if`, `continue-on-error`, `GITHUB_ENV`, `GITHUB_PATH`, step outputs, `workflow_dispatch` input defaults and common `${{ }}` expressions (including `fromJSON`). `uses` actions are not executed (tools must already be installed on the Mac); `upload-artifact` paths select the downloaded files. Secrets, `github.token` and `hashFiles()` are not available.
 
-Run builds only for repositories whose code you trust. Build tools can execute project-provided scripts and plugins on the Mac. Keep the Flask server on a trusted private network. The interface is intended for local use; anyone who can reach the panel may be able to edit projects or push changes.
+Because commands are unrestricted, devices other than the computer running the panel must log in (any username; the password is printed at startup and stored in `panel_password.txt`). The connection is plain HTTP, so use it only on a trusted network.
+
+## Scripts, terminal and remote desktop
+
+- **.sh scripts** of the selected project run like a one-step workflow; files they build inside the project can be downloaded.
+- **Terminal** runs single non-interactive commands on the Mac (120 s limit).
+- **Pulpit** shows the Mac screen in the browser (noVNC, MPL-2.0, in `static/novnc/`), tunnelled over SSH to port 5900. Enable Screen Sharing on the Mac. After updating, run `python -m pip install -r requirements.txt`.
 
 ## In-app updater
 
