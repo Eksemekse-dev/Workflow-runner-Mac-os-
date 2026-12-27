@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 import paramiko, yaml
 from scp import SCPClient
 from flask import Flask, abort, jsonify, render_template, request, send_file
+from expressions import EXPRESSION, condition, evaluate, interpolate, to_text
 
 ROOT = Path(__file__).resolve().parent
 BUILDS = ROOT / "builds"
@@ -138,22 +139,6 @@ def check_branch(value):
         raise ValueError("Nieprawidłowa nazwa gałęzi.")
     return value
 
-EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
-CONTEXT = {"github.workspace": "GITHUB_WORKSPACE", "github.ref_name": "GITHUB_REF_NAME",
-           "github.sha": "GITHUB_SHA", "github.repository": "GITHUB_REPOSITORY",
-           "runner.temp": "RUNNER_TEMP", "runner.os": "RUNNER_OS"}
-
-def expression_variable(expression):
-    if expression.startswith("env.") and re.fullmatch(r"env\.[A-Za-z_]\w*", expression):
-        return expression[4:]
-    return CONTEXT.get(expression)
-
-def quote_value(value):
-    """Cytuje wartość dla powłoki, zamieniając obsługiwane ${{ }} na zmienne."""
-    parts = EXPRESSION.split(value)
-    return "".join(('"${%s}"' % expression_variable(x)) if i % 2 else shlex.quote(x)
-                   for i, x in enumerate(parts) if i % 2 or x) or "''"
-
 def ordered_jobs(jobs):
     done, result = set(), []
     def visit(jid, seen):
@@ -173,15 +158,17 @@ def ordered_jobs(jobs):
 
 def matrix_combinations(matrix):
     if not isinstance(matrix, dict):
-        raise ValueError("matrix musi być wpisane wprost w YAML (bez wyrażeń typu fromJSON).")
+        raise ValueError("matrix musi być mapą.")
     axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    include, exclude = matrix.get("include") or [], matrix.get("exclude") or []
     if any(not isinstance(v, list) for v in axes.values()):
         raise ValueError("Każda oś matrix musi być listą.")
+    if any(not isinstance(rules, list) or any(not isinstance(x, dict) for x in rules) for rules in (include, exclude)):
+        raise ValueError("matrix.include i matrix.exclude muszą być listami map.")
     combos = [dict(zip(axes, values)) for values in itertools.product(*axes.values())] if axes else []
-    combos = [c for c in combos
-              if not any(all(c.get(k) == v for k, v in rule.items()) for rule in matrix.get("exclude") or [])]
+    combos = [c for c in combos if not any(all(c.get(k) == v for k, v in rule.items()) for rule in exclude)]
     extra = []
-    for item in matrix.get("include") or []:
+    for item in include:
         matching = [c for c in combos if all(c[k] == v for k, v in item.items() if k in axes)]
         for combo in matching:
             combo.update(item)
@@ -192,34 +179,38 @@ def matrix_combinations(matrix):
         raise ValueError("matrix ma więcej niż 30 wariantów.")
     return combos
 
-def apply_matrix(node, values, key=None):
-    """Wstawia wartości matrix do wszystkich tekstów joba."""
+def evaluate_tree(node, context):
+    """Rozwija wyrażenia w definicji matrix; samo ${{ }} może dać listę lub mapę."""
     if isinstance(node, dict):
-        return {k: apply_matrix(v, values, k) for k, v in node.items() if k != "strategy"}
+        return {k: evaluate_tree(v, context) for k, v in node.items()}
     if isinstance(node, list):
-        return [apply_matrix(v, values) for v in node]
-    if not isinstance(node, str):
-        return node
-    def text(name):
-        value = values.get(name, "")
-        return str(value).lower() if isinstance(value, bool) else str(value)
-    node = re.sub(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", lambda m: text(m[1]), node)
-    if key == "if":  # np. matrix.target == 'x'
-        node = re.sub(r"matrix\.([\w-]+)", lambda m: repr(text(m[1])), node)
-        match = re.fullmatch(r"\s*(?:\$\{\{)?\s*'([^']*)'\s*(==|!=)\s*'([^']*)'\s*(?:\}\})?\s*", node)
-        if match:
-            return "success()" if (match[1] == match[3]) == (match[2] == "==") else "false"
+        return [evaluate_tree(v, context) for v in node]
+    if isinstance(node, str):
+        whole = EXPRESSION.fullmatch(node.strip())
+        return evaluate(whole[1], context) if whole else interpolate(node, context)
     return node
 
-def expand_jobs(jobs):
-    for jid, definition in ordered_jobs(jobs):
+def dispatch_inputs(data):
+    triggers = data.get("on", data.get(True))  # YAML 1.1 czyta "on" jako true
+    dispatch = triggers.get("workflow_dispatch") if isinstance(triggers, dict) else None
+    result = {}
+    for key, spec in ((dispatch or {}).get("inputs") or {}).items():
+        spec = spec or {}
+        result[key] = spec.get("default", False if spec.get("type") == "boolean" else "")
+    return result
+
+def expand_jobs(data):
+    context = {"inputs": dispatch_inputs(data), "github": {"event_name": "workflow_dispatch"}}
+    for jid, definition in ordered_jobs(data["jobs"]):
+        needs = definition.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else list(needs)
         matrix = (definition.get("strategy") or {}).get("matrix")
         if matrix is None:
-            yield str(jid), definition
+            yield str(jid), str(jid), needs, {}, definition
             continue
-        for values in matrix_combinations(matrix):
-            label = f"{jid} ({', '.join(str(v) for v in values.values())})"
-            yield label, apply_matrix(definition, values)
+        for values in matrix_combinations(evaluate_tree(matrix, context)):
+            label = f"{jid} ({', '.join(to_text(v) for v in values.values())})"
+            yield label, str(jid), needs, values, definition
 
 def inspect_workflow(raw):
     if not raw or len(raw) > 250000:
@@ -230,85 +221,80 @@ def inspect_workflow(raw):
         raise ValueError(f"Niepoprawny YAML: {exc}")
     if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict) or not data["jobs"]:
         raise ValueError("Workflow musi zawierać sekcję jobs.")
-    plan, unsupported, warnings, artifact_paths = [], [], [], []
-
-    def check_expressions(text, where):
-        for expression in EXPRESSION.findall(text):
-            if not expression_variable(expression):
-                unsupported.append(f"{where}: nieobsługiwane wyrażenie ${{{{ {expression} }}}}.")
+    plan, unsupported, warnings = [], [], []
+    inputs = dispatch_inputs(data)
+    uploads = False
 
     def defaults(node):
         return ((node.get("defaults") or {}).get("run") or {})
 
-    for jid, definition in expand_jobs(data["jobs"]):
+    def check(text, where):
+        probe = {"inputs": inputs}
+        for match in EXPRESSION.finditer(str(text)):
+            if re.search(r"\bhashFiles\s*\(", match[1]):
+                unsupported.append(f"{where}: hashFiles() nie jest obsługiwane.")
+            elif not re.search(r"\bfromJSON\b", match[1]):
+                try:
+                    evaluate(match[1], probe)
+                except (ValueError, IndexError) as exc:
+                    unsupported.append(f"{where}: {exc}")
+            if re.search(r"\bsecrets\.", match[1]):
+                warnings.append(f"{where}: sekrety nie są dostępne (będą puste).")
+
+    for label, base, needs, matrix, definition in expand_jobs(data):
+        context = {"matrix": matrix, "inputs": inputs, "github": {"event_name": "workflow_dispatch"}}
         runner = definition.get("runs-on")
-        runners = runner if isinstance(runner, list) else [runner]
-        if not any(isinstance(x, str) and x.lower().startswith("macos") for x in runners):
-            raise ValueError(f"Job '{jid}' nie używa runnera macOS.")
-        if definition.get("if") is not None:
-            warnings.append(f"Job {jid}: warunek 'if' jest ignorowany.")
+        runners = [interpolate(x, context) for x in (runner if isinstance(runner, list) else [runner])]
+        if not any(x.lower().startswith("macos") for x in runners):
+            raise ValueError(f"Job '{label}' nie używa runnera macOS.")
+        job_if = definition.get("if")
         for number, step in enumerate(definition.get("steps") or [], 1):
-            where = f"{jid}, krok {number}"
+            where = f"{label}, krok {number}"
             if not isinstance(step, dict):
                 unsupported.append(f"{where}: nieprawidłowy krok.")
                 continue
-            if str(step.get("if")).strip().lower() == "false":
-                continue
+            item = {"job": label, "base": base, "needs": needs, "matrix": matrix, "job_if": job_if,
+                    "id": step.get("id"), "if": step.get("if"),
+                    "continue_on_error": step.get("continue-on-error", False)}
             if "uses" in step:
                 action = str(step["uses"])
+                with_ = step.get("with") or {}
+                item.update(kind="action", action=action, note="Akcje GitHuba nie są wykonywane.",
+                            name=interpolate(step.get("name", action), context))
                 if action.startswith("actions/upload-artifact@"):
-                    artifact_paths += str((step.get("with") or {}).get("path", "")).split()
-                elif not action.startswith("actions/checkout@"):
+                    uploads = True
+                    item["paths"] = str(with_.get("path", ""))
+                elif action.startswith("actions/checkout@"):
+                    item["full_history"] = str(with_.get("fetch-depth", "")) == "0"
+                elif not action.startswith("actions/cache@"):
                     warnings.append(f"{where}: akcja {action} zostanie pominięta. Potrzebne narzędzia muszą być już na Macu.")
-                plan.append({"job": str(jid), "name": str(step.get("name", action)), "kind": "action",
-                             "note": "Akcje GitHuba nie są wykonywane."})
+                plan.append(item)
                 continue
             script = step.get("run")
             if not isinstance(script, str):
                 unsupported.append(f"{where}: wymagane run lub uses.")
                 continue
-            condition = str(step.get("if", "")).replace("${{", "").replace("}}", "").strip()
-            if condition not in ("", "success()", "always()"):
-                unsupported.append(f"{where}: warunek 'if: {condition}' nie jest obsługiwany.")
-            shell = str(step.get("shell") or defaults(definition).get("shell") or defaults(data).get("shell") or "bash")
+            explicit = step.get("shell") or defaults(definition).get("shell") or defaults(data).get("shell")
+            shell = str(explicit or "bash")
             if shell not in ("bash", "sh", "zsh"):
                 unsupported.append(f"{where}: powłoka '{shell}' nie jest obsługiwana.")
                 shell = "bash"
             cwd = str(step.get("working-directory") or defaults(definition).get("working-directory")
                       or defaults(data).get("working-directory") or "")
-            env = {}
-            for node in (data, definition, step):
-                for key, value in (node.get("env") or {}).items():
+            layers = [node.get("env") or {} for node in (data, definition, step)]
+            for layer in layers:
+                for key, value in layer.items():
                     if not re.fullmatch(r"[A-Za-z_]\w*", str(key)):
                         unsupported.append(f"{where}: błędna nazwa zmiennej {key}.")
-                        continue
-                    value = str(value).lower() if isinstance(value, bool) else str("" if value is None else value)
-                    check_expressions(value, where)
-                    env[str(key)] = value
-            check_expressions(script + " " + cwd, where)
+                    check(value, where)
+            check(script + "\n" + cwd, where)
             first = next((x.strip() for x in script.splitlines() if x.strip()), "run")
-            plan.append({"job": str(jid), "name": str(step.get("name") or first), "kind": "script",
-                         "script": script, "shell": shell, "cwd": cwd, "env": env})
-    return {"name": str(data.get("name", "GitHub Actions workflow")), "plan": plan,
-            "unsupported": unsupported, "warnings": warnings, "artifact_paths": artifact_paths}
+            item.update(kind="script", script=script, shell=shell, pipefail=explicit == "bash",
+                        cwd=cwd, env=layers, name=interpolate(step.get("name") or first, context))
+            plan.append(item)
+    return {"name": str(data.get("name", "GitHub Actions workflow")), "plan": plan, "inputs": inputs,
+            "unsupported": unsupported, "warnings": list(dict.fromkeys(warnings)), "uploads": uploads}
 
-# Przygotowanie środowiska podobnego do GitHub Actions (zgodne z bash 3.2 z macOS).
-STEP_PRELUDE = r"""
-touch "$GITHUB_ENV" "$GITHUB_PATH" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
-while IFS= read -r _l || [ -n "$_l" ]; do
-  case "$_l" in
-    *'<<'*) _k="${_l%%<<*}"; _d="${_l#*<<}"
-      case "$_k" in *=*) export "${_l%%=*}=${_l#*=}"; continue;; esac
-      _v=""; _n=""
-      while IFS= read -r _x && [ "$_x" != "$_d" ]; do _v="$_v$_n$_x"; _n=$'\n'; done
-      export "$_k=$_v";;
-    *=*) export "${_l%%=*}=${_l#*=}";;
-  esac
-done < "$GITHUB_ENV"
-while IFS= read -r _p || [ -n "$_p" ]; do [ -n "$_p" ] && export PATH="$_p:$PATH"; done < "$GITHUB_PATH"
-export GITHUB_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null)"
-export GITHUB_REF_NAME="$(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD 2>/dev/null)"
-"""
 # Bez Homebrew "brew install x" przechodzi, jeśli program x już jest.
 BREW_SHIM = r"""
 if ! command -v brew >/dev/null 2>&1; then
@@ -327,29 +313,136 @@ if ! command -v brew >/dev/null 2>&1; then
 fi
 """
 
-def build_step_script(step, repo_dir, state_dir, repository):
-    job_dir = state_dir + "/" + re.sub(r"[^A-Za-z0-9_-]", "_", step["job"])
-    lines = ["set -e",
-             "export CI=true GITHUB_ACTIONS=true RUNNER_OS=macOS",
-             "export GITHUB_WORKSPACE=" + shlex.quote(repo_dir),
-             "export GITHUB_REPOSITORY=" + shlex.quote(repository),
-             "export RUNNER_TEMP=" + shlex.quote(state_dir + "/tmp"),
-             "export GITHUB_ENV=" + shlex.quote(job_dir + ".env"),
-             "export GITHUB_PATH=" + shlex.quote(job_dir + ".path"),
-             "export GITHUB_OUTPUT=" + shlex.quote(job_dir + ".output"),
-             "export GITHUB_STEP_SUMMARY=" + shlex.quote(job_dir + ".summary"),
-             STEP_PRELUDE, BREW_SHIM]
-    lines += [f"export {key}={quote_value(value)}" for key, value in step["env"].items()]
+def parse_kv(text):
+    """Format plików GITHUB_ENV i GITHUB_OUTPUT: K=V albo K<<KONIEC ... KONIEC."""
+    result, lines = {}, iter(text.split("\n"))
+    for line in lines:
+        heredoc = re.fullmatch(r"([^=<]+)<<(.+)", line)
+        if heredoc:
+            value = []
+            for extra in lines:
+                if extra == heredoc[2]:
+                    break
+                value.append(extra)
+            result[heredoc[1]] = "\n".join(value)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            result[key] = value
+    return result
+
+def resolve_step(step, context):
+    """Zwraca (skrypt, katalog, env) z rozwiniętymi wyrażeniami."""
+    env = {}
+    context["env"] = dict(context["job_env"])
+    for layer in step["env"]:
+        for key, value in layer.items():
+            resolved = interpolate(to_text(value), context)
+            # pusty token nie może przesłonić logowania gh na Macu
+            if not (str(key) in ("GH_TOKEN", "GITHUB_TOKEN") and not resolved):
+                env[str(key)] = context["env"][str(key)] = resolved
+    env.update(context["job_env"])  # GITHUB_ENV z wcześniejszych kroków
+    context["env"].update(context["job_env"])
+    return interpolate(step["script"], context), interpolate(step["cwd"], context), env
+
+def build_step_script(step, script, cwd, env, context, files, paths):
+    github = context["github"]
+    exports = {"CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_OS": "macOS",
+               "GITHUB_WORKSPACE": github["workspace"], "GITHUB_REPOSITORY": github["repository"],
+               "GITHUB_REF": github["ref"], "GITHUB_REF_NAME": github["ref_name"], "GITHUB_SHA": github["sha"],
+               "GITHUB_EVENT_NAME": github["event_name"], "GITHUB_RUN_NUMBER": github["run_number"],
+               "RUNNER_TEMP": context["runner"]["temp"], **files, **env}
+    lines = ["set -e"] + [f"export {k}={shlex.quote(to_text(v))}" for k, v in exports.items()]
+    lines += [f"export PATH={shlex.quote(p)}:\"$PATH\"" for p in paths]
+    lines.append(BREW_SHIM)
     lines.append('cd "$GITHUB_WORKSPACE"')
-    if step["cwd"]:
-        lines.append("cd " + quote_value(step["cwd"]))
-    if step["shell"] == "bash":
+    if cwd:
+        lines.append("cd " + shlex.quote(cwd))
+    if step["pipefail"]:
         lines.append("set -o pipefail")
-    body = EXPRESSION.sub(lambda m: "${%s}" % expression_variable(m[1]), step["script"])
     # Świeży runner GitHuba nie ma Theos; na stałym Macu nie klonujemy go drugi raz.
-    body = re.sub(r"(?m)^(\s*)(git clone [^\n]*github\.com/theos/theos(?:\.git)? +\"?\$\{?HOME\}?/theos\"?\s*)$",
-                  r'\1[ -d "$HOME/theos/.git" ] || \2', body)
-    return "\n".join(lines + [body, ""])
+    script = re.sub(r"(?m)^(\s*)(git clone [^\n]*github\.com/theos/theos(?:\.git)? +\"?\$\{?HOME\}?/theos\"?\s*)$",
+                    r'\1[ -d "$HOME/theos/.git" ] || \2', script)
+    return "\n".join(lines + [script, ""])
+
+def remote_read(client, command):
+    _, stdout, _ = client.exec_command(command, timeout=60)
+    return stdout.read().decode("utf-8", errors="replace")
+
+def run_step(client, step, context, state, index, state_dir):
+    """Wykonuje jeden krok 'run' i zbiera jego GITHUB_ENV / PATH / OUTPUT."""
+    script, cwd, env = resolve_step(step, context)
+    base = f"{state_dir}/step{index}"
+    files = {"GITHUB_ENV": base + ".env", "GITHUB_PATH": base + ".path",
+             "GITHUB_OUTPUT": base + ".output", "GITHUB_STEP_SUMMARY": base + ".summary"}
+    content = build_step_script(step, script, cwd, env, context, files, state["path"])
+    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    target = shlex.quote(base + ".sh")
+    touch = "touch " + " ".join(shlex.quote(x) for x in files.values())
+    command = f"{touch} && echo {encoded} | base64 --decode > {target} && {step['shell']} {target} </dev/null"
+    try:
+        remote_run(client, command, label=script.strip())
+    finally:
+        read = lambda key: remote_read(client, "cat " + shlex.quote(files[key]) + " 2>/dev/null")
+        state["env"].update(parse_kv(read("GITHUB_ENV")))
+        state["path"] += [x for x in read("GITHUB_PATH").split("\n") if x]
+        state["outputs"] = parse_kv(read("GITHUB_OUTPUT"))
+
+def run_plan(client, parsed, remote_repo, state_dir, repository):
+    """Wykonuje kroki jak GitHub: if, continue-on-error, needs. Zwraca (błędy, ścieżki artefaktów)."""
+    git = "git -C " + shlex.quote(remote_repo) + " "
+    sha = remote_read(client, git + "rev-parse HEAD").strip()
+    ref_name = remote_read(client, git + "rev-parse --abbrev-ref HEAD").strip()
+    github = {"workspace": remote_repo, "repository": repository, "repository_owner": repository.split("/")[0],
+              "sha": sha, "ref_name": ref_name, "ref": "refs/heads/" + ref_name,
+              "event_name": "workflow_dispatch", "run_number": str(int(time.time() // 60)), "token": ""}
+    states, failed_jobs, errors, artifacts = {}, set(), [], []
+    for index, step in enumerate(parsed["plan"], 1):
+        with lock:
+            if job["status"] == "stopping":
+                raise InterruptedError("Build zatrzymany przez użytkownika.")
+        begin_step(index)
+        state = states.setdefault(step["job"], {"env": {}, "path": [], "steps": {}, "failed": False, "outputs": {}})
+        context = {"github": github, "matrix": step["matrix"], "inputs": parsed["inputs"],
+                   "runner": {"os": "macOS", "temp": state_dir + "/tmp"}, "steps": state["steps"],
+                   "job_env": state["env"], "env": dict(state["env"]), "secrets": {}}
+        state["outputs"] = {}
+        outcome = "skipped"
+        try:
+            blocked = any(x in failed_jobs for x in step["needs"])
+            run = (condition(step["job_if"], context, blocked)
+                   and condition(step["if"], context, state["failed"]))
+            if not run:
+                log("Pominięto: warunek if nie jest spełniony.")
+            elif step["kind"] == "action":
+                if step.get("full_history") and remote_read(client, git + "rev-parse --is-shallow-repository").strip() == "true":
+                    remote_run(client, git + "fetch --unshallow --tags origin", timeout=900)
+                    outcome = "success"
+                elif step.get("paths"):
+                    artifacts += interpolate(step["paths"], context).split()
+                    outcome = "success"
+                else:
+                    log(f"[POMINIĘTO] {step['name']}: {step['note']}")
+            else:
+                run_step(client, step, context, state, index, state_dir)
+                outcome = "success"
+        except InterruptedError:
+            raise
+        except (RuntimeError, ValueError, IndexError, TimeoutError) as exc:
+            log("ERROR: " + str(exc))
+            outcome = "failure"
+        conclusion = outcome
+        if outcome == "failure":
+            if step["continue_on_error"] in (True, "true"):
+                conclusion = "success"
+                log("continue-on-error: build idzie dalej.")
+            else:
+                state["failed"] = True
+                failed_jobs.add(step["base"])
+                errors.append(f"{step['job']}: {step['name']}")
+        if step["id"]:
+            state["steps"][step["id"]] = {"outputs": state["outputs"], "outcome": outcome, "conclusion": conclusion}
+        end_step(outcome)
+    return errors, artifacts
 
 def remote_run(client, command, timeout=3600, label=None):
     log("$ " + (label or command))
@@ -386,7 +479,7 @@ def remote_run(client, command, timeout=3600, label=None):
         raise RuntimeError(f"Zdalna komenda zakończyła się kodem {code}.")
     return
 
-def remote_artifacts(client, remote_repo, jid, extra_paths=()):
+def remote_artifacts(client, remote_repo, jid, extra_paths=(), scan=True):
     _, home_stream, _ = client.exec_command("printf %s \"$HOME\"")
     home = home_stream.read().decode("utf-8", errors="replace").strip()
     remote_out = home.rstrip("/") + f"/LocalActions-artifacts/{jid}"
@@ -397,6 +490,8 @@ def remote_artifacts(client, remote_repo, jid, extra_paths=()):
         "find " + shlex.quote(remote_repo) + " -path '*/.git' -prune -o -path '*/.build' -prune -o "
         "-type d \\( -name '*.app' -o -name '*.xcarchive' \\) -print"
     )
+    if not scan:  # workflow sam wskazuje artefakty
+        command = "true"
     for pattern in extra_paths:  # ścieżki z actions/upload-artifact
         pattern = pattern.removeprefix("./").rstrip("/")
         if not pattern or pattern.startswith(("/", "!", "~")) or ".." in pattern or "${{" in pattern:
@@ -465,31 +560,19 @@ def execute(repository, raw_workflow, jid, branch=""):
             git = "git -C " + shlex.quote(remote_repo) + " "
             remote_run(client, git + "fetch --depth 1 origin " + shlex.quote("refs/heads/" + branch), timeout=600)
             remote_run(client, git + "checkout -f -B " + shlex.quote(branch) + " FETCH_HEAD")
-            remote_run(client, git + "clean -fdx -e .build")
+            remote_run(client, git + "clean -fdx -e .build -e target")
         log(f"Workflow: {parsed['name']}")
         log("Wszystkie komendy builda są wykonywane na zdalnym Macu przez SSH.")
         state_dir = home.rstrip("/") + "/LocalActions-run/" + jid
         remote_run(client, "mkdir -p " + shlex.quote(state_dir + "/tmp"), label="przygotowanie katalogu roboczego")
-        for index, step in enumerate(parsed["plan"], 1):
-            with lock:
-                if job["status"] == "stopping":
-                    raise InterruptedError("Build zatrzymany przez użytkownika.")
-            begin_step(index)
-            if step["kind"] == "action":
-                log(f"[POMINIĘTO] {step['name']}: {step['note']}")
-                end_step("skipped")
-                continue
-            script = build_step_script(step, remote_repo, state_dir, f"{owner}/{name}")
-            encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
-            file = shlex.quote(f"{state_dir}/step{index}.sh")
-            command = f"echo {encoded} | base64 --decode > {file} && {step['shell']} {file} </dev/null"
-            remote_run(client, command, label=step["script"].strip())
+        errors, upload_paths = run_plan(client, parsed, remote_repo, state_dir, f"{owner}/{name}")
         begin_step(len(job["steps"]) - 1)
-        artifacts = remote_artifacts(client, remote_repo, jid, parsed["artifact_paths"])
+        artifacts = remote_artifacts(client, remote_repo, jid, upload_paths, scan=not parsed["uploads"])
         with lock:
             job["artifacts"] = artifacts
             if job["status"] != "stopping":
-                job["status"] = "success"
+                job["status"] = "failed" if errors else "success"
+                job["error"] = "; ".join(errors) or None
         log(f"Pobrano artefakty na Windows: {len(artifacts)}")
         end_step("success")
     except InterruptedError as exc:

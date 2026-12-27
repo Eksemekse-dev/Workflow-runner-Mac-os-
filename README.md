@@ -80,7 +80,7 @@ The editor limits text files to 1 MB and blocks path traversal and symlink edits
 
 ## Workflow support
 
-Every `run` block is executed on the Mac as one bash script, with `env`, `working-directory`, `needs`, `GITHUB_ENV` and `GITHUB_PATH`. There is no command allowlist. `uses` actions are not executed (tools must already be installed on the Mac). `strategy.matrix` variants run one after another. Secrets, custom `if` conditions and most `${{ }}` expressions are not supported.
+Every `run` block is executed on the Mac as a shell script. Supported: `env`, `defaults`, `working-directory`, `needs`, `strategy.matrix`, `if`, `continue-on-error`, `GITHUB_ENV`, `GITHUB_PATH`, step outputs, `workflow_dispatch` input defaults and common `${{ }}` expressions (including `fromJSON`). `uses` actions are not executed (tools must already be installed on the Mac); `upload-artifact` paths select the downloaded files. Secrets, `github.token` and `hashFiles()` are not available.
 
 Because commands are unrestricted, devices other than the computer running the panel must log in (any username; the password is printed at startup and stored in `panel_password.txt`). The connection is plain HTTP, so use it only on a trusted network.
 
